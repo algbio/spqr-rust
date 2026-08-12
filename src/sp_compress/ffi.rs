@@ -1,11 +1,17 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::sp_compress::direct::try_compress_degree2_direct_indexed;
-use crate::sp_compress::direct_wide::try_compress_degree2_direct_indexed_u64;
+use crate::sp_compress::direct_wide::{
+    decode_u40_endpoint, edge_selection_u40, edge_selection_u64,
+    try_compress_degree2_direct_indexed_subset_u40, try_compress_degree2_direct_indexed_subset_u64,
+    try_compress_degree2_direct_indexed_u40, try_compress_degree2_direct_indexed_u64,
+    EdgeSelection,
+};
 use crate::sp_compress::integration::{
     build_core_spqr_parts_fast, core_edges_have_no_non_loop_parallel, CompressAndSpqrResult,
     CoreNodeMapper,
 };
+use crate::sp_compress::reconstruct::{separator_factors_from_compress_result, SeparatorFactor};
 use crate::sp_compress::reduction::{
     compress_borrowed, compress_borrowed_timed, compress_borrowed_with_max_original_edge_id,
     CompressionTimings,
@@ -23,6 +29,20 @@ pub struct InputEdge64 {
     pub v: u64,
     pub original_edge_id: u64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpCompressEdgeSelection {
+    pub packed_u40_low_ptr: *const u32,
+    pub packed_u40_high_ptr: *const u8,
+    pub packed_u64_ptr: *const u64,
+    pub identity_prefix_len: u64,
+    pub total_len: u64,
+    pub begin: u64,
+    pub count: u64,
+}
+
+const EDGE_CONVERSION_PARALLEL_THRESHOLD: usize = 1 << 20;
 
 #[inline]
 fn checked_u64_to_u32(value: u64) -> Option<u32> {
@@ -80,50 +100,199 @@ unsafe fn wide_indexed_slices<'a>(
     ))
 }
 
+struct WideIndexedU40Slices<'a> {
+    src_low: &'a [u32],
+    dst_low: &'a [u32],
+    src_high: &'a [u8],
+    dst_high: &'a [u8],
+    contractible: &'a [u8],
+}
+
+unsafe fn wide_indexed_u40_slices<'a>(
+    src_low_ptr: *const u32,
+    dst_low_ptr: *const u32,
+    src_high_ptr: *const u8,
+    dst_high_ptr: *const u8,
+    edges_len: u64,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+) -> Option<WideIndexedU40Slices<'a>> {
+    Some(WideIndexedU40Slices {
+        src_low: ffi_slice(src_low_ptr, edges_len)?,
+        dst_low: ffi_slice(dst_low_ptr, edges_len)?,
+        src_high: ffi_slice(src_high_ptr, edges_len)?,
+        dst_high: ffi_slice(dst_high_ptr, edges_len)?,
+        contractible: ffi_slice(contractible_ptr, contractible_len)?,
+    })
+}
+
+unsafe fn indexed_subset_selection<'a>(
+    selection_ptr: *const SpCompressEdgeSelection,
+) -> Option<EdgeSelection<'a>> {
+    if selection_ptr.is_null() {
+        return None;
+    }
+    let selection = &*selection_ptr;
+    let packed_len = selection
+        .total_len
+        .checked_sub(selection.identity_prefix_len)?;
+    match (
+        selection.packed_u40_low_ptr.is_null(),
+        selection.packed_u40_high_ptr.is_null(),
+        selection.packed_u64_ptr.is_null(),
+    ) {
+        (true, true, true) if packed_len == 0 => edge_selection_u64(
+            selection.identity_prefix_len,
+            selection.total_len,
+            selection.begin,
+            selection.count,
+            &[],
+        ),
+        (true, true, false) => edge_selection_u64(
+            selection.identity_prefix_len,
+            selection.total_len,
+            selection.begin,
+            selection.count,
+            ffi_slice(selection.packed_u64_ptr, packed_len)?,
+        ),
+        (false, false, true) => edge_selection_u40(
+            selection.identity_prefix_len,
+            selection.total_len,
+            selection.begin,
+            selection.count,
+            ffi_slice(selection.packed_u40_low_ptr, packed_len)?,
+            ffi_slice(selection.packed_u40_high_ptr, packed_len)?,
+        ),
+        _ => None,
+    }
+}
+
 fn downcast_u64_edges(n_nodes: u64, edges: &[InputEdge64]) -> Option<(u32, Vec<InputEdge>)> {
     let n32 = checked_u64_to_u32(n_nodes)?;
-    let mut out = Vec::with_capacity(edges.len());
-    for e in edges {
-        out.push(InputEdge {
-            u: NodeId(checked_u64_to_u32(e.u)?),
-            v: NodeId(checked_u64_to_u32(e.v)?),
-            original_edge_id: EdgeId(checked_u64_to_u32(e.original_edge_id)?),
-        });
+    if edges.len() > u32::MAX as usize {
+        return None;
     }
-    Some((n32, out))
+
+    let workers = crate::spqr_thread_count()
+        .min(edges.len().div_ceil(EDGE_CONVERSION_PARALLEL_THRESHOLD))
+        .max(1);
+
+    if workers == 1 {
+        let mut out = Vec::with_capacity(edges.len());
+        for e in edges {
+            out.push(InputEdge {
+                u: NodeId(checked_u64_to_u32(e.u)?),
+                v: NodeId(checked_u64_to_u32(e.v)?),
+                original_edge_id: EdgeId(checked_u64_to_u32(e.original_edge_id)?),
+            });
+        }
+        return Some((n32, out));
+    } else {
+        let mut out = vec![InputEdge::default(); edges.len()];
+        let chunk_len = edges.len().div_ceil(workers);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let failed = &failed;
+        std::thread::scope(|scope| {
+            for (out_chunk, edge_chunk) in out.chunks_mut(chunk_len).zip(edges.chunks(chunk_len)) {
+                scope.spawn(move || {
+                    for (dst, e) in out_chunk.iter_mut().zip(edge_chunk) {
+                        let Some(u) = checked_u64_to_u32(e.u) else {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        let Some(v) = checked_u64_to_u32(e.v) else {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        let Some(original_edge_id) = checked_u64_to_u32(e.original_edge_id) else {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        *dst = InputEdge {
+                            u: NodeId(u),
+                            v: NodeId(v),
+                            original_edge_id: EdgeId(original_edge_id),
+                        };
+                    }
+                });
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        Some((n32, out))
+    }
+}
+
+fn parallel_wide_edge_map<F>(
+    len: usize,
+    fill: F,
+) -> Option<Vec<crate::sp_compress::wide::InputEdge>>
+where
+    F: Fn(usize) -> Option<crate::sp_compress::wide::InputEdge> + Send + Sync,
+{
+    let workers = crate::spqr_thread_count()
+        .min(len.div_ceil(EDGE_CONVERSION_PARALLEL_THRESHOLD))
+        .max(1);
+    if workers == 1 {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(fill(i)?);
+        }
+        return Some(out);
+    }
+
+    let mut out = vec![crate::sp_compress::wide::InputEdge::default(); len];
+    let chunk_len = len.div_ceil(workers);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let failed = &failed;
+    let fill = &fill;
+    std::thread::scope(|scope| {
+        for (chunk_index, out_chunk) in out.chunks_mut(chunk_len).enumerate() {
+            scope.spawn(move || {
+                let start = chunk_index * chunk_len;
+                for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                    let Some(edge) = fill(start + offset) else {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    *dst = edge;
+                }
+            });
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn wide_edges_from_ffi(edges: &[InputEdge64]) -> Option<Vec<crate::sp_compress::wide::InputEdge>> {
-    let mut out = Vec::with_capacity(edges.len());
-    for e in edges {
-        if e.original_edge_id >= crate::sp_compress::wide::TAG_BIT {
-            return None;
-        }
-        out.push(crate::sp_compress::wide::InputEdge {
-            u: crate::wide::NodeId(e.u),
-            v: crate::wide::NodeId(e.v),
-            original_edge_id: crate::wide::EdgeId(e.original_edge_id),
-        });
-    }
-    Some(out)
+    parallel_wide_edge_map(edges.len(), |i| {
+        let e = edges[i];
+        (e.original_edge_id < crate::sp_compress::wide::TAG_BIT).then_some(
+            crate::sp_compress::wide::InputEdge {
+                u: crate::wide::NodeId(e.u),
+                v: crate::wide::NodeId(e.v),
+                original_edge_id: crate::wide::EdgeId(e.original_edge_id),
+            },
+        )
+    })
 }
 
 fn wide_edges_from_ffi_dense(
     edges: &[InputEdge64],
 ) -> Option<Vec<crate::sp_compress::wide::InputEdge>> {
-    let mut out = Vec::with_capacity(edges.len());
-    for (i, e) in edges.iter().enumerate() {
-        if e.original_edge_id != i as u64 || e.original_edge_id >= crate::sp_compress::wide::TAG_BIT
-        {
-            return None;
-        }
-        out.push(crate::sp_compress::wide::InputEdge {
-            u: crate::wide::NodeId(e.u),
-            v: crate::wide::NodeId(e.v),
-            original_edge_id: crate::wide::EdgeId(e.original_edge_id),
-        });
-    }
-    Some(out)
+    parallel_wide_edge_map(edges.len(), |i| {
+        let e = edges[i];
+        (e.original_edge_id == i as u64 && e.original_edge_id < crate::sp_compress::wide::TAG_BIT)
+            .then_some(crate::sp_compress::wide::InputEdge {
+                u: crate::wide::NodeId(e.u),
+                v: crate::wide::NodeId(e.v),
+                original_edge_id: crate::wide::EdgeId(e.original_edge_id),
+            })
+    })
 }
 
 fn wide_edges_from_arrays(
@@ -133,18 +302,16 @@ fn wide_edges_from_arrays(
     if src.len() != dst.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(src.len());
-    for i in 0..src.len() {
+    parallel_wide_edge_map(src.len(), |i| {
         if (i as u64) >= crate::sp_compress::wide::TAG_BIT {
             return None;
         }
-        out.push(crate::sp_compress::wide::InputEdge {
+        Some(crate::sp_compress::wide::InputEdge {
             u: crate::wide::NodeId(src[i]),
             v: crate::wide::NodeId(dst[i]),
             original_edge_id: crate::wide::EdgeId(i as u64),
-        });
-    }
-    Some(out)
+        })
+    })
 }
 
 #[repr(C)]
@@ -488,17 +655,24 @@ fn box_wide_tree(
     mut timings: Option<&mut SpCompressTimings>,
 ) -> *mut SpCompressHandle {
     let handle = if build_core_spqr != 0 {
-        let t0 = Instant::now();
-        let (core_spqr, core_node_inv) =
-            build_core_spqr_wide_timed(&macro_tree, timings.as_deref_mut());
-        if let Some(t) = timings.as_mut() {
-            t.t_build_spqr_core_us = t0.elapsed().as_micros() as u64;
+        if success {
+            let t0 = Instant::now();
+            let (core_spqr, core_node_inv) =
+                build_core_spqr_wide_timed(&macro_tree, timings.as_deref_mut());
+            if let Some(t) = timings.as_mut() {
+                t.t_build_spqr_core_us = t0.elapsed().as_micros() as u64;
+            }
+            SpCompressHandle::WideWithSpqr(Box::new(make_wide_spqr_result(
+                macro_tree,
+                core_spqr,
+                core_node_inv,
+            )))
+        } else {
+            SpCompressHandle::WidePlainTree {
+                tree: macro_tree,
+                success,
+            }
         }
-        SpCompressHandle::WideWithSpqr(Box::new(make_wide_spqr_result(
-            macro_tree,
-            core_spqr,
-            core_node_inv,
-        )))
     } else {
         SpCompressHandle::WidePlainTree {
             tree: macro_tree,
@@ -555,6 +729,17 @@ pub enum SpCompressHandle {
     WideWithSpqr(Box<CompressAndWideSpqrResult>),
 }
 
+pub struct SpCompressSeparatorFactors {
+    factors: Vec<SeparatorFactor>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpCompressSeparatorFactorView {
+    pub factors_ptr: *const SeparatorFactor,
+    pub factors_len: u64,
+}
+
 impl SpCompressHandle {
     fn tree(&self) -> Option<&SpTree> {
         match self {
@@ -580,6 +765,13 @@ impl SpCompressHandle {
             SpCompressHandle::WideWithSpqr(_) => true,
         }
     }
+}
+
+fn failed_wide_handle() -> *mut SpCompressHandle {
+    Box::into_raw(Box::new(SpCompressHandle::WidePlainTree {
+        tree: crate::sp_compress::wide::SpTree::default(),
+        success: false,
+    }))
 }
 
 #[inline(always)]
@@ -859,33 +1051,36 @@ pub unsafe extern "C" fn sp_compress_ffi(
         slice::from_raw_parts(contractible_ptr, contractible_len as usize)
     };
 
+    let cr = compress_borrowed_with_max_original_edge_id(
+        n_nodes,
+        edges_slice,
+        contr_slice,
+        max_original_edge_id,
+    );
+    let success = cr.success;
+    let macro_tree = cr.tree;
+
     let handle = if build_core_spqr != 0 {
-        let cr = compress_borrowed_with_max_original_edge_id(
-            n_nodes,
-            edges_slice,
-            contr_slice,
-            max_original_edge_id,
-        );
-        let macro_tree = cr.tree;
-        let (core_spqr, core_node_remap, core_node_inv) =
-            build_core_spqr_parts_fast(n_nodes, &macro_tree);
-        let r = CompressAndSpqrResult::from_parts(
-            macro_tree,
-            core_spqr,
-            core_node_remap,
-            core_node_inv,
-        );
-        SpCompressHandle::WithSpqr(Box::new(r))
+        if success {
+            let (core_spqr, core_node_remap, core_node_inv) =
+                build_core_spqr_parts_fast(n_nodes, &macro_tree);
+            let r = CompressAndSpqrResult::from_parts(
+                macro_tree,
+                core_spqr,
+                core_node_remap,
+                core_node_inv,
+            );
+            SpCompressHandle::WithSpqr(Box::new(r))
+        } else {
+            SpCompressHandle::PlainTree {
+                tree: macro_tree,
+                success,
+            }
+        }
     } else {
-        let r = compress_borrowed_with_max_original_edge_id(
-            n_nodes,
-            edges_slice,
-            contr_slice,
-            max_original_edge_id,
-        );
         SpCompressHandle::PlainTree {
-            tree: r.tree,
-            success: r.success,
+            tree: macro_tree,
+            success,
         }
     };
 
@@ -1216,9 +1411,173 @@ pub unsafe extern "C" fn sp_compress_indexed_ffi_u64(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn sp_compress_indexed_ffi_u40(
+    n_nodes: u64,
+    src_low_ptr: *const u32,
+    dst_low_ptr: *const u32,
+    src_high_ptr: *const u8,
+    dst_high_ptr: *const u8,
+    edges_len: u64,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+    build_core_spqr: u8,
+) -> *mut SpCompressHandle {
+    let Some(edges) = wide_indexed_u40_slices(
+        src_low_ptr,
+        dst_low_ptr,
+        src_high_ptr,
+        dst_high_ptr,
+        edges_len,
+        contractible_ptr,
+        contractible_len,
+    ) else {
+        return ptr::null_mut();
+    };
+
+    if let Some(cr) = try_compress_degree2_direct_indexed_u40(
+        n_nodes,
+        edges.src_low,
+        edges.dst_low,
+        edges.src_high,
+        edges.dst_high,
+        edges.contractible,
+    ) {
+        return box_wide_tree(cr.tree, cr.success, build_core_spqr, None);
+    }
+
+    let mut unpacked = Vec::with_capacity(edges.src_low.len());
+    for i in 0..edges.src_low.len() {
+        unpacked.push(InputEdge64 {
+            u: decode_u40_endpoint(edges.src_low[i], edges.src_high[i]),
+            v: decode_u40_endpoint(edges.dst_low[i], edges.dst_high[i]),
+            original_edge_id: i as u64,
+        });
+    }
+    make_wide_handle(
+        n_nodes,
+        &unpacked,
+        edges.contractible,
+        build_core_spqr,
+        None,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_indexed_subset_ffi_u64(
+    n_nodes: u64,
+    src_ptr: *const u64,
+    dst_ptr: *const u64,
+    edges_len: u64,
+    selection_ptr: *const SpCompressEdgeSelection,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+    build_core_spqr: u8,
+) -> *mut SpCompressHandle {
+    let Some((src, dst, contractible)) = wide_indexed_slices(
+        src_ptr,
+        dst_ptr,
+        edges_len,
+        contractible_ptr,
+        contractible_len,
+    ) else {
+        return failed_wide_handle();
+    };
+    let Some(selection) = indexed_subset_selection(selection_ptr) else {
+        return failed_wide_handle();
+    };
+    let Some(compression) =
+        try_compress_degree2_direct_indexed_subset_u64(n_nodes, src, dst, contractible, selection)
+    else {
+        return failed_wide_handle();
+    };
+    box_wide_tree(compression.tree, compression.success, build_core_spqr, None)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_indexed_subset_ffi_u40(
+    n_nodes: u64,
+    src_low_ptr: *const u32,
+    dst_low_ptr: *const u32,
+    src_high_ptr: *const u8,
+    dst_high_ptr: *const u8,
+    edges_len: u64,
+    selection_ptr: *const SpCompressEdgeSelection,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+    build_core_spqr: u8,
+) -> *mut SpCompressHandle {
+    let Some(edges) = wide_indexed_u40_slices(
+        src_low_ptr,
+        dst_low_ptr,
+        src_high_ptr,
+        dst_high_ptr,
+        edges_len,
+        contractible_ptr,
+        contractible_len,
+    ) else {
+        return failed_wide_handle();
+    };
+    let Some(selection) = indexed_subset_selection(selection_ptr) else {
+        return failed_wide_handle();
+    };
+    let Some(compression) = try_compress_degree2_direct_indexed_subset_u40(
+        n_nodes,
+        edges.src_low,
+        edges.dst_low,
+        edges.src_high,
+        edges.dst_high,
+        edges.contractible,
+        selection,
+    ) else {
+        return failed_wide_handle();
+    };
+    box_wide_tree(compression.tree, compression.success, build_core_spqr, None)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn sp_compress_free(handle: *mut SpCompressHandle) {
     if !handle.is_null() {
         drop(Box::from_raw(handle));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_build_separator_factors(
+    handle: *const SpCompressHandle,
+) -> *mut SpCompressSeparatorFactors {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let SpCompressHandle::WithSpqr(result) = &*handle else {
+        return ptr::null_mut();
+    };
+    let factors = separator_factors_from_compress_result(result);
+    Box::into_raw(Box::new(SpCompressSeparatorFactors { factors }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_get_separator_factors(
+    factors: *const SpCompressSeparatorFactors,
+) -> SpCompressSeparatorFactorView {
+    if factors.is_null() {
+        return SpCompressSeparatorFactorView {
+            factors_ptr: ptr::null(),
+            factors_len: 0,
+        };
+    }
+    let factors = &(*factors).factors;
+    SpCompressSeparatorFactorView {
+        factors_ptr: factors.as_ptr(),
+        factors_len: factors.len() as u64,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_separator_factors_free(
+    factors: *mut SpCompressSeparatorFactors,
+) {
+    if !factors.is_null() {
+        drop(Box::from_raw(factors));
     }
 }
 
@@ -1682,6 +2041,117 @@ mod tests {
     use super::*;
     use crate::EdgeId;
 
+    fn split_u40(values: &[u64]) -> (Vec<u32>, Vec<u8>) {
+        (
+            values.iter().map(|&value| value as u32).collect(),
+            values.iter().map(|&value| (value >> 32) as u8).collect(),
+        )
+    }
+
+    fn k4(offset: u64) -> ([u64; 6], [u64; 6]) {
+        (
+            [offset, offset, offset, offset + 1, offset + 1, offset + 2],
+            [
+                offset + 1,
+                offset + 2,
+                offset + 3,
+                offset + 2,
+                offset + 3,
+                offset + 3,
+            ],
+        )
+    }
+
+    fn assert_wide_macro_columns_equal(
+        left: &crate::sp_compress::wide::SpTree,
+        right: &crate::sp_compress::wide::SpTree,
+    ) {
+        assert_eq!(left.macros.len(), right.macros.len());
+        for (a, b) in left.macros.iter().zip(&right.macros) {
+            assert_eq!(
+                (
+                    a.kind,
+                    a._pad,
+                    a.left,
+                    a.right,
+                    a.children_offset,
+                    a.children_count,
+                ),
+                (
+                    b.kind,
+                    b._pad,
+                    b.left,
+                    b.right,
+                    b.children_offset,
+                    b.children_count,
+                )
+            );
+        }
+        assert_eq!(left.children, right.children);
+        assert_eq!(left.core_edges.len(), right.core_edges.len());
+        for (a, b) in left.core_edges.iter().zip(&right.core_edges) {
+            assert_eq!((a.u, a.v, a.child), (b.u, b.v, b.child));
+        }
+        assert!(left.core_nodes == right.core_nodes);
+        assert_eq!(
+            (
+                left.stats.input_nodes,
+                left.stats.input_edges,
+                left.stats.core_nodes,
+                left.stats.core_edges_count,
+                left.stats.macro_count,
+                left.stats.macro_series,
+                left.stats.macro_parallel,
+                left.stats.series_reductions,
+                left.stats.parallel_reductions,
+                left.stats.iterations,
+                left.stats.fully_sp_reducible,
+            ),
+            (
+                right.stats.input_nodes,
+                right.stats.input_edges,
+                right.stats.core_nodes,
+                right.stats.core_edges_count,
+                right.stats.macro_count,
+                right.stats.macro_series,
+                right.stats.macro_parallel,
+                right.stats.series_reductions,
+                right.stats.parallel_reductions,
+                right.stats.iterations,
+                right.stats.fully_sp_reducible,
+            )
+        );
+    }
+
+    fn wide_original_edge_ids(tree: &crate::sp_compress::wide::SpTree) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for edge in &tree.core_edges {
+            tree.for_each_original_edge(edge.child, &mut |edge_id| ids.push(edge_id.0));
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    unsafe fn assert_wide_columns_equal(
+        left: *const SpCompressHandle,
+        right: *const SpCompressHandle,
+    ) {
+        assert!(!left.is_null());
+        assert!(!right.is_null());
+        let (SpCompressHandle::WideWithSpqr(left), SpCompressHandle::WideWithSpqr(right)) =
+            (&*left, &*right)
+        else {
+            panic!("expected wide core-SPQR handles");
+        };
+        assert_wide_macro_columns_equal(&left.macro_tree, &right.macro_tree);
+        assert!(left.core_node_inv == right.core_node_inv);
+        let (Some(left_core), Some(right_core)) = (&left.core_spqr, &right.core_spqr) else {
+            panic!("expected a core SPQR tree");
+        };
+        assert!(left_core.tree == right_core.tree);
+        assert!(left_core.self_loops == right_core.self_loops);
+    }
+
     #[test]
     fn ffi_compress_basic() {
         let edges = [
@@ -1806,6 +2276,340 @@ mod tests {
             );
             assert!(!h.is_null());
             sp_compress_free(h);
+        }
+    }
+
+    #[test]
+    fn indexed_u40_fast_path_matches_u64_columns() {
+        let (src, dst) = k4(0);
+        let (src_low, src_high) = split_u40(&src);
+        let (dst_low, dst_high) = split_u40(&dst);
+        let contractible = [0u8; 4];
+
+        let u64_direct =
+            try_compress_degree2_direct_indexed_u64(4, &src, &dst, &contractible).unwrap();
+        let u40_direct = try_compress_degree2_direct_indexed_u40(
+            4,
+            &src_low,
+            &dst_low,
+            &src_high,
+            &dst_high,
+            &contractible,
+        )
+        .unwrap();
+        assert_wide_macro_columns_equal(&u64_direct.tree, &u40_direct.tree);
+
+        unsafe {
+            let u64_handle = sp_compress_indexed_ffi_u64(
+                4,
+                src.as_ptr(),
+                dst.as_ptr(),
+                src.len() as u64,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                1,
+            );
+            let u40_handle = sp_compress_indexed_ffi_u40(
+                4,
+                src_low.as_ptr(),
+                dst_low.as_ptr(),
+                src_high.as_ptr(),
+                dst_high.as_ptr(),
+                src_low.len() as u64,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                1,
+            );
+            assert_wide_columns_equal(u64_handle, u40_handle);
+            sp_compress_free(u64_handle);
+            sp_compress_free(u40_handle);
+        }
+    }
+
+    #[test]
+    fn indexed_u40_matches_u64_above_u32() {
+        let base = u32::MAX as u64 + 100;
+        let (src, dst) = k4(base);
+        let (src_low, src_high) = split_u40(&src);
+        let (dst_low, dst_high) = split_u40(&dst);
+        let contractible = [0u8; 4];
+
+        unsafe {
+            let u64_handle = sp_compress_indexed_ffi_u64(
+                base + 4,
+                src.as_ptr(),
+                dst.as_ptr(),
+                src.len() as u64,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                1,
+            );
+            let u40_handle = sp_compress_indexed_ffi_u40(
+                base + 4,
+                src_low.as_ptr(),
+                dst_low.as_ptr(),
+                src_high.as_ptr(),
+                dst_high.as_ptr(),
+                src_low.len() as u64,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                1,
+            );
+            assert_wide_columns_equal(u64_handle, u40_handle);
+            assert!((*u40_handle)
+                .wide_tree()
+                .unwrap()
+                .core_nodes
+                .iter()
+                .any(|node| node.0 > u32::MAX as u64));
+            sp_compress_free(u64_handle);
+            sp_compress_free(u40_handle);
+        }
+    }
+
+    #[test]
+    fn indexed_u40_rejects_a_missing_column() {
+        let low = [0u32];
+        let high = [0u8];
+        let contractible = [0u8; 2];
+        unsafe {
+            let handle = sp_compress_indexed_ffi_u40(
+                2,
+                low.as_ptr(),
+                low.as_ptr(),
+                ptr::null(),
+                high.as_ptr(),
+                1,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                0,
+            );
+            assert!(handle.is_null());
+        }
+    }
+
+    #[test]
+    fn indexed_subset_u64_uses_an_identity_prefix() {
+        let src = [0u64, 1, 2];
+        let dst = [1u64, 2, 3];
+        let contractible = [0u8, 1, 1, 0];
+        let selection = SpCompressEdgeSelection {
+            packed_u40_low_ptr: ptr::null(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: ptr::null(),
+            identity_prefix_len: 3,
+            total_len: 3,
+            begin: 0,
+            count: 3,
+        };
+
+        unsafe {
+            let handle = sp_compress_indexed_subset_ffi_u64(
+                4,
+                src.as_ptr(),
+                dst.as_ptr(),
+                src.len() as u64,
+                &selection,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                0,
+            );
+            assert!(!handle.is_null());
+            assert_eq!(sp_compress_success(handle), 1);
+            assert_eq!(
+                wide_original_edge_ids((*handle).wide_tree().unwrap()),
+                vec![0, 1, 2]
+            );
+            sp_compress_free(handle);
+        }
+    }
+
+    #[test]
+    fn indexed_subset_u64_endpoints_accept_u40_ids_after_an_offset() {
+        let src = [0u64, 0, 1, 0, 0, 2, 3];
+        let dst = [0u64, 0, 2, 0, 1, 3, 3];
+        let packed = [6u64, 4, 2, 5];
+        let (packed_low, packed_high) = split_u40(&packed);
+        let contractible = [0u8, 1, 1, 0];
+        let selection = SpCompressEdgeSelection {
+            packed_u40_low_ptr: packed_low.as_ptr(),
+            packed_u40_high_ptr: packed_high.as_ptr(),
+            packed_u64_ptr: ptr::null(),
+            identity_prefix_len: 1,
+            total_len: 5,
+            begin: 2,
+            count: 3,
+        };
+
+        unsafe {
+            let handle = sp_compress_indexed_subset_ffi_u64(
+                4,
+                src.as_ptr(),
+                dst.as_ptr(),
+                src.len() as u64,
+                &selection,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                0,
+            );
+            assert!(!handle.is_null());
+            assert_eq!(sp_compress_success(handle), 1);
+            assert_eq!(
+                wide_original_edge_ids((*handle).wide_tree().unwrap()),
+                vec![2, 4, 5]
+            );
+            sp_compress_free(handle);
+        }
+    }
+
+    #[test]
+    fn indexed_subset_rejects_invalid_selection_bounds_and_endpoints() {
+        let src = [0u64, 1];
+        let dst = [1u64, 2];
+        let contractible = [0u8, 1, 0];
+        let out_of_bounds = [2u64];
+        let packed_u40_low = [0u32];
+        let packed_u40_high = [0u8];
+        let packed_u64 = [0u64];
+        let invalid_edge = SpCompressEdgeSelection {
+            packed_u40_low_ptr: ptr::null(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: out_of_bounds.as_ptr(),
+            identity_prefix_len: 0,
+            total_len: 1,
+            begin: 0,
+            count: 1,
+        };
+        let invalid_window = SpCompressEdgeSelection {
+            packed_u40_low_ptr: ptr::null(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: ptr::null(),
+            identity_prefix_len: 0,
+            total_len: 0,
+            begin: 1,
+            count: 0,
+        };
+        let bad_endpoint_src = [0u64, 1];
+        let bad_endpoint_dst = [1u64, 3];
+        let identity = SpCompressEdgeSelection {
+            packed_u40_low_ptr: ptr::null(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: ptr::null(),
+            identity_prefix_len: 2,
+            total_len: 2,
+            begin: 0,
+            count: 2,
+        };
+        let ambiguous_encoding = SpCompressEdgeSelection {
+            packed_u40_low_ptr: packed_u40_low.as_ptr(),
+            packed_u40_high_ptr: packed_u40_high.as_ptr(),
+            packed_u64_ptr: packed_u64.as_ptr(),
+            identity_prefix_len: 0,
+            total_len: 1,
+            begin: 0,
+            count: 1,
+        };
+        let incomplete_u40_encoding = SpCompressEdgeSelection {
+            packed_u40_low_ptr: packed_u40_low.as_ptr(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: ptr::null(),
+            identity_prefix_len: 0,
+            total_len: 1,
+            begin: 0,
+            count: 1,
+        };
+
+        unsafe {
+            for (src, dst, selection) in [
+                (&src[..], &dst[..], &invalid_edge),
+                (&src[..], &dst[..], &invalid_window),
+                (&bad_endpoint_src[..], &bad_endpoint_dst[..], &identity),
+                (&src[..], &dst[..], &ambiguous_encoding),
+                (&src[..], &dst[..], &incomplete_u40_encoding),
+            ] {
+                let handle = sp_compress_indexed_subset_ffi_u64(
+                    3,
+                    src.as_ptr(),
+                    dst.as_ptr(),
+                    src.len() as u64,
+                    selection,
+                    contractible.as_ptr(),
+                    contractible.len() as u64,
+                    0,
+                );
+                assert!(!handle.is_null());
+                assert_eq!(sp_compress_success(handle), 0);
+                sp_compress_free(handle);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_subset_u40_endpoints_accept_u64_ids_and_match_explicit_edges() {
+        let src = [0u64, 0, 1, 0, 0, 2, 3];
+        let dst = [0u64, 0, 2, 0, 1, 3, 3];
+        let (src_low, src_high) = split_u40(&src);
+        let (dst_low, dst_high) = split_u40(&dst);
+        let packed = [6u64, 4, 2, 5];
+        let contractible = [0u8, 1, 1, 0];
+        let selection = SpCompressEdgeSelection {
+            packed_u40_low_ptr: ptr::null(),
+            packed_u40_high_ptr: ptr::null(),
+            packed_u64_ptr: packed.as_ptr(),
+            identity_prefix_len: 1,
+            total_len: 5,
+            begin: 2,
+            count: 3,
+        };
+        let explicit = [
+            InputEdge64 {
+                u: src[4],
+                v: dst[4],
+                original_edge_id: 4,
+            },
+            InputEdge64 {
+                u: src[2],
+                v: dst[2],
+                original_edge_id: 2,
+            },
+            InputEdge64 {
+                u: src[5],
+                v: dst[5],
+                original_edge_id: 5,
+            },
+        ];
+
+        unsafe {
+            let selected = sp_compress_indexed_subset_ffi_u40(
+                4,
+                src_low.as_ptr(),
+                dst_low.as_ptr(),
+                src_high.as_ptr(),
+                dst_high.as_ptr(),
+                src.len() as u64,
+                &selection,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                0,
+            );
+            let contiguous = sp_compress_ffi_u64(
+                4,
+                explicit.as_ptr(),
+                explicit.len() as u64,
+                contractible.as_ptr(),
+                contractible.len() as u64,
+                0,
+            );
+            assert!(!selected.is_null());
+            assert!(!contiguous.is_null());
+            assert_eq!(sp_compress_success(selected), 1);
+            assert_eq!(sp_compress_success(contiguous), 1);
+            assert_wide_macro_columns_equal(
+                (*selected).wide_tree().unwrap(),
+                (*contiguous).wide_tree().unwrap(),
+            );
+            sp_compress_free(selected);
+            sp_compress_free(contiguous);
         }
     }
 

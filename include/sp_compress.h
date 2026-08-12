@@ -12,6 +12,20 @@ extern "C" {
 #endif
 
 typedef struct SpCompressHandle SpCompressHandle;
+typedef struct SpCompressSeparatorFactors SpCompressSeparatorFactors;
+
+typedef struct {
+    uint32_t first;
+    uint32_t second;
+    uint8_t child_has_internal_alt;
+    uint8_t parent_has_internal_alt;
+    uint8_t _padding[2];
+} SpCompressSeparatorFactor;
+
+typedef struct {
+    const SpCompressSeparatorFactor* factors_ptr;
+    uint64_t factors_len;
+} SpCompressSeparatorFactorView;
 
 typedef struct {
     uint32_t u;
@@ -24,6 +38,18 @@ typedef struct {
     uint64_t v;
     uint64_t original_edge_id;
 } SpCompressInputEdge64;
+
+/* Logical order: [0, identity_prefix_len), then the packed IDs.
+ * Use either the U40 pair or the U64 pointer, independently of endpoint width. */
+typedef struct {
+    const uint32_t* packed_u40_low_ptr;
+    const uint8_t* packed_u40_high_ptr;
+    const uint64_t* packed_u64_ptr;
+    uint64_t identity_prefix_len;
+    uint64_t total_len;
+    uint64_t begin;
+    uint64_t count;
+} SpCompressEdgeSelection;
 
 typedef uint64_t SpCompressChildRef;
 typedef uint64_t SpCompressSize;
@@ -236,6 +262,14 @@ void sp_compress_free(SpCompressHandle* handle);
 
 uint8_t sp_compress_success(const SpCompressHandle* handle);
 
+/* Lossless normalized SPQR tree-edge factors. The returned owner borrows no
+ * caller storage and must be released with sp_compress_separator_factors_free. */
+SpCompressSeparatorFactors* sp_compress_build_separator_factors(
+    const SpCompressHandle* handle);
+SpCompressSeparatorFactorView sp_compress_get_separator_factors(
+    const SpCompressSeparatorFactors* factors);
+void sp_compress_separator_factors_free(SpCompressSeparatorFactors* factors);
+
 SpCompressTreeView sp_compress_get_tree(const SpCompressHandle* handle);
 SpCompressTreeView64 sp_compress_get_tree_u64(const SpCompressHandle* handle);
 
@@ -376,6 +410,39 @@ SpCompressHandle* sp_compress_indexed_ffi_u64(
     const uint64_t* src_ptr,
     const uint64_t* dst_ptr,
     uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    uint8_t build_core_spqr);
+
+SpCompressHandle* sp_compress_indexed_ffi_u40(
+    uint64_t n_nodes,
+    const uint32_t* src_low_ptr,
+    const uint32_t* dst_low_ptr,
+    const uint8_t* src_high_ptr,
+    const uint8_t* dst_high_ptr,
+    uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    uint8_t build_core_spqr);
+
+SpCompressHandle* sp_compress_indexed_subset_ffi_u64(
+    uint64_t n_nodes,
+    const uint64_t* src_ptr,
+    const uint64_t* dst_ptr,
+    uint64_t edges_len,
+    const SpCompressEdgeSelection* selection_ptr,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    uint8_t build_core_spqr);
+
+SpCompressHandle* sp_compress_indexed_subset_ffi_u40(
+    uint64_t n_nodes,
+    const uint32_t* src_low_ptr,
+    const uint32_t* dst_low_ptr,
+    const uint8_t* src_high_ptr,
+    const uint8_t* dst_high_ptr,
+    uint64_t edges_len,
+    const SpCompressEdgeSelection* selection_ptr,
     const uint8_t* contractible_ptr,
     uint64_t contractible_len,
     uint8_t build_core_spqr);

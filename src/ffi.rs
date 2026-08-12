@@ -807,7 +807,6 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_cyclic_u64(
     wide_bc_tree_from_arrays_u64(num_nodes, src, dst, num_edges, false, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn wide_bc_tree_from_packed_arrays_u40(
     num_nodes: u64,
     src_low: *const u32,
@@ -2587,6 +2586,430 @@ mod ffi64_tests {
         }
     }
 
+    #[test]
+    fn ffi_u64_releases_adjacency_but_keeps_edges() {
+        unsafe {
+            let src = [0u64, 0, 0, 1, 1, 2];
+            let dst = [1u64, 2, 3, 2, 3, 3];
+            let g = spqr_graph_from_arrays_u64(4, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            assert!(!g.is_null());
+            let r = spqr_build_u64(g);
+            assert!(!r.is_null());
+
+            spqr_graph_release_adjacency_u64(g);
+            assert_eq!(spqr_graph_num_nodes_u64(g), 4);
+            assert_eq!(spqr_graph_num_edges_u64(g), src.len() as u64);
+            let mut copied_src = [u64::MAX; 6];
+            let mut copied_dst = [u64::MAX; 6];
+            assert!(spqr_graph_copy_edges_u64(
+                g,
+                0,
+                copied_src.as_mut_ptr(),
+                copied_dst.as_mut_ptr(),
+                src.len() as u64,
+            ));
+            assert_eq!(copied_src, src);
+            assert_eq!(copied_dst, dst);
+
+            spqr_result_free_u64(r);
+            spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_releasing_build_keeps_edge_columns() {
+        unsafe {
+            let src = [0u64, 0, 0, 1, 1, 2];
+            let dst = [1u64, 2, 3, 2, 3, 3];
+            let g = spqr_graph_from_arrays_u64(4, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            assert!(!g.is_null());
+
+            let r = spqr_build_u64_releasing(g);
+            assert!(!r.is_null());
+            assert_eq!(spqr_graph_num_edges_u64(g), src.len() as u64);
+            let mut copied_src = [u64::MAX; 6];
+            let mut copied_dst = [u64::MAX; 6];
+            assert!(spqr_graph_copy_edges_u64(
+                g,
+                0,
+                copied_src.as_mut_ptr(),
+                copied_dst.as_mut_ptr(),
+                src.len() as u64,
+            ));
+            assert_eq!(copied_src, src);
+            assert_eq!(copied_dst, dst);
+
+            spqr_result_free_u64(r);
+            spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_payload_outlives_graph() {
+        unsafe {
+            let src = [0u64, 0, 0, 1, 1, 2];
+            let dst = [1u64, 2, 3, 2, 3, 3];
+            let graph = spqr_graph_from_arrays_u64(4, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            assert!(!graph.is_null());
+
+            let result = spqr_build_u64_payload_releasing(graph);
+            assert!(!result.is_null());
+            assert_eq!(spqr_graph_num_edges_u64(graph), 0);
+            spqr_graph_free_u64(graph);
+
+            let tree = spqr_payload_result_tree_u64(result);
+            let mut columns = std::mem::MaybeUninit::<SpqrPayloadTreeColumns64>::uninit();
+            assert!(spqr_payload_tree_columns_u64(tree, columns.as_mut_ptr()));
+            assert!(columns.assume_init().tree_nodes > 0);
+            spqr_payload_result_free_u64(result);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_edge_storage_can_be_filled_before_adjacency() {
+        unsafe {
+            let src = [0u64, 0, 0, 1, 1, 2];
+            let dst = [1u64, 2, 3, 2, 3, 3];
+            let g = spqr_graph_new_edge_storage_u64(4, src.len() as u64);
+            assert!(!g.is_null());
+            let storage = spqr_graph_edge_storage_mut_u64(g);
+            assert!(!storage.is_null());
+            for edge in 0..src.len() {
+                *storage.add(edge * 2) = dst[edge];
+                *storage.add(edge * 2 + 1) = src[edge];
+            }
+            assert!(spqr_graph_finalize_edge_storage_u64(g));
+
+            let r = spqr_build_u64_releasing(g);
+            assert!(!r.is_null());
+            let mut copied_src = [u64::MAX; 6];
+            let mut copied_dst = [u64::MAX; 6];
+            assert!(spqr_graph_copy_edges_u64(
+                g,
+                0,
+                copied_src.as_mut_ptr(),
+                copied_dst.as_mut_ptr(),
+                src.len() as u64,
+            ));
+            assert_eq!(copied_src, src);
+            assert_eq!(copied_dst, dst);
+
+            spqr_result_free_u64(r);
+            spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_split_packed_edge_storage_keeps_edges() {
+        unsafe {
+            let src = [0u64, 0, 0, 1, 1, 2];
+            let dst = [1u64, 2, 3, 2, 3, 3];
+            let g = spqr_graph_new_split_packed_edge_storage_u40(4, src.len() as u64);
+            assert!(!g.is_null());
+
+            let source_low = spqr_graph_split_packed_edge_storage_source_low_mut_u40(g);
+            let source_high = spqr_graph_split_packed_edge_storage_source_high_mut_u40(g);
+            assert!(!source_low.is_null() && !source_high.is_null());
+            for edge in 0..src.len() {
+                *source_low.add(edge) = src[edge] as u32;
+                *source_high.add(edge) = (src[edge] >> 32) as u8;
+            }
+
+            assert!(spqr_graph_allocate_split_packed_edge_storage_target_u40(g));
+            let target_low = spqr_graph_split_packed_edge_storage_target_low_mut_u40(g);
+            let target_high = spqr_graph_split_packed_edge_storage_target_high_mut_u40(g);
+            assert!(!target_low.is_null() && !target_high.is_null());
+            for edge in 0..dst.len() {
+                *target_low.add(edge) = dst[edge] as u32;
+                *target_high.add(edge) = (dst[edge] >> 32) as u8;
+            }
+
+            assert!(spqr_graph_finalize_edge_storage_u64(g));
+            let mut packed = SpqrPackedU40Column64 {
+                low: ptr::null(),
+                high: ptr::null(),
+                count: 0,
+            };
+            assert!(!spqr_graph_packed_half_edges_u40(g, &mut packed));
+            let mut source = SpqrPackedU40Column64 {
+                low: ptr::null(),
+                high: ptr::null(),
+                count: 0,
+            };
+            let mut target = SpqrPackedU40Column64 {
+                low: ptr::null(),
+                high: ptr::null(),
+                count: 0,
+            };
+            assert!(spqr_graph_split_packed_edges_u40(
+                g,
+                &mut source,
+                &mut target
+            ));
+            assert_eq!(source.count, src.len() as u64);
+            assert_eq!(target.count, dst.len() as u64);
+            for edge in 0..src.len() {
+                assert_eq!(*source.low.add(edge) as u64, src[edge]);
+                assert_eq!(*target.low.add(edge) as u64, dst[edge]);
+            }
+            let r = spqr_build_u64_releasing(g);
+            assert!(!r.is_null());
+            let mut copied_src = [u64::MAX; 6];
+            let mut copied_dst = [u64::MAX; 6];
+            assert!(spqr_graph_copy_edges_u64(
+                g,
+                0,
+                copied_src.as_mut_ptr(),
+                copied_dst.as_mut_ptr(),
+                src.len() as u64,
+            ));
+            assert_eq!(copied_src, src);
+            assert_eq!(copied_dst, dst);
+
+            spqr_result_free_u64(r);
+            spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_wide_bc_tree_exports_u64_offsets() {
+        unsafe {
+            let src = [0u64, 0, 1, 1, 2];
+            let dst = [0u64, 1, 2, 1, 2];
+            let tree =
+                spqr_wide_bc_tree_from_arrays_u64(3, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            assert!(!tree.is_null());
+
+            let mut components = 0;
+            let mut blocks = 0;
+            let mut total_nodes = 0;
+            let mut total_edges = 0;
+            let mut cuts = 0;
+            spqr_wide_bc_tree_get_sizes_u64(
+                tree,
+                &mut components,
+                &mut blocks,
+                &mut total_nodes,
+                &mut total_edges,
+                &mut cuts,
+            );
+            assert_eq!((components, blocks, total_edges, cuts), (1, 5, 5, 1));
+            assert!(spqr_wide_bc_tree_is_cut_vertex_u64(tree, 1));
+            assert!(!spqr_wide_bc_tree_is_biconnected_u64(tree));
+
+            let mut node_offsets = vec![0; blocks as usize + 1];
+            let mut nodes = vec![0; total_nodes as usize];
+            let mut edge_offsets = vec![0; blocks as usize + 1];
+            let mut edges = vec![0; total_edges as usize];
+            let mut cut_vertices = vec![0; cuts as usize];
+            assert!(spqr_wide_bc_tree_bulk_export_u64(
+                tree,
+                node_offsets.as_mut_ptr(),
+                nodes.as_mut_ptr(),
+                edge_offsets.as_mut_ptr(),
+                edges.as_mut_ptr(),
+                cut_vertices.as_mut_ptr(),
+            ));
+
+            let mut view_nodes_len = 0;
+            let mut view_edges_len = 0;
+            let mut view_cuts_len = 0;
+            let view_nodes = spqr_wide_bc_tree_nodes_u64(tree, &mut view_nodes_len);
+            let view_edges = spqr_wide_bc_tree_edges_u64(tree, &mut view_edges_len);
+            let view_cuts = spqr_wide_bc_tree_cut_vertices_u64(tree, &mut view_cuts_len);
+            assert_eq!(view_nodes_len, total_nodes);
+            assert_eq!(view_edges_len, total_edges);
+            assert_eq!(view_cuts_len, cuts);
+            assert_eq!(
+                std::slice::from_raw_parts(view_nodes, view_nodes_len as usize),
+                nodes.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(view_edges, view_edges_len as usize),
+                edges.as_slice()
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(view_cuts, view_cuts_len as usize),
+                cut_vertices.as_slice()
+            );
+
+            assert_eq!(node_offsets[0], 0);
+            assert_eq!(node_offsets[blocks as usize], total_nodes);
+            assert_eq!(edge_offsets[0], 0);
+            assert_eq!(edge_offsets[blocks as usize], total_edges);
+            edges.sort_unstable();
+            assert_eq!(edges, vec![0, 1, 2, 3, 4]);
+            assert_eq!(cut_vertices, vec![1]);
+
+            spqr_wide_bc_tree_free_u64(tree);
+        }
+    }
+
+    #[test]
+    fn ffi_packed_wide_bc_tree_expands_implicit_nodes() {
+        unsafe {
+            let src = [0u32, 1, 2, 1];
+            let dst = [1u32, 2, 0, 1];
+            let high = [0u8; 4];
+            let tree = spqr_wide_bc_tree_from_packed_arrays_u40(
+                3,
+                src.as_ptr(),
+                high.as_ptr(),
+                dst.as_ptr(),
+                high.as_ptr(),
+                src.len() as u64,
+            );
+            assert!(!tree.is_null());
+            assert_eq!(spqr_wide_bc_tree_identity_node_prefix_u64(tree), 3);
+
+            let mut components = 0;
+            let mut blocks = 0;
+            let mut total_nodes = 0;
+            let mut total_edges = 0;
+            let mut cuts = 0;
+            spqr_wide_bc_tree_get_sizes_u64(
+                tree,
+                &mut components,
+                &mut blocks,
+                &mut total_nodes,
+                &mut total_edges,
+                &mut cuts,
+            );
+            assert_eq!(
+                (components, blocks, total_nodes, total_edges, cuts),
+                (1, 2, 4, 4, 0)
+            );
+
+            let mut node_offsets = vec![0; blocks as usize + 1];
+            let mut nodes = vec![0; total_nodes as usize];
+            assert!(spqr_wide_bc_tree_bulk_export_u64(
+                tree,
+                node_offsets.as_mut_ptr(),
+                nodes.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            assert_eq!(node_offsets, vec![0, 3, 4]);
+            assert_eq!(nodes, vec![0, 1, 2, 1]);
+
+            let mut low = ptr::null();
+            let mut high = ptr::null();
+            let mut length = 0;
+            assert!(spqr_wide_bc_tree_nodes_u40(
+                tree,
+                &mut low,
+                &mut high,
+                &mut length
+            ));
+            assert_eq!(length, 1);
+            assert_eq!(*low, 1);
+            assert_eq!(*high, 0);
+            spqr_wide_bc_tree_free_u64(tree);
+        }
+    }
+
+    #[test]
+    fn ffi_packed_wide_bc_tree_expands_implicit_edges() {
+        unsafe {
+            let src = [0u32, 1, 2];
+            let dst = [1u32, 2, 0];
+            let high = [0u8; 3];
+            let tree = spqr_wide_bc_tree_from_packed_arrays_u40(
+                3,
+                src.as_ptr(),
+                high.as_ptr(),
+                dst.as_ptr(),
+                high.as_ptr(),
+                src.len() as u64,
+            );
+            assert!(!tree.is_null());
+            assert_eq!(spqr_wide_bc_tree_identity_edge_prefix_u64(tree), 3);
+
+            let mut components = 0;
+            let mut blocks = 0;
+            let mut total_nodes = 0;
+            let mut total_edges = 0;
+            let mut cuts = 0;
+            spqr_wide_bc_tree_get_sizes_u64(
+                tree,
+                &mut components,
+                &mut blocks,
+                &mut total_nodes,
+                &mut total_edges,
+                &mut cuts,
+            );
+            assert_eq!(
+                (components, blocks, total_nodes, total_edges, cuts),
+                (1, 1, 3, 3, 0)
+            );
+
+            let mut edge_offsets = vec![0; blocks as usize + 1];
+            let mut edges = vec![0; total_edges as usize];
+            assert!(spqr_wide_bc_tree_bulk_export_u64(
+                tree,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                edge_offsets.as_mut_ptr(),
+                edges.as_mut_ptr(),
+                ptr::null_mut(),
+            ));
+            assert_eq!(edge_offsets, vec![0, 3]);
+            assert_eq!(edges, vec![0, 1, 2]);
+
+            let mut low = ptr::null();
+            let mut high = ptr::null();
+            let mut length = 0;
+            assert!(spqr_wide_bc_tree_edges_u40(
+                tree,
+                &mut low,
+                &mut high,
+                &mut length
+            ));
+            assert_eq!(length, 0);
+            spqr_wide_bc_tree_free_u64(tree);
+        }
+    }
+
+    #[test]
+    fn ffi_compact_wide_bc_tree_rejects_node_export() {
+        unsafe {
+            let src = [0u32, 1, 2];
+            let dst = [1u32, 2, 0];
+            let high = [0u8; 3];
+            let tree = spqr_wide_bc_tree_from_packed_arrays_compact_u40(
+                3,
+                src.as_ptr(),
+                high.as_ptr(),
+                dst.as_ptr(),
+                high.as_ptr(),
+                src.len() as u64,
+            );
+            assert!(!tree.is_null());
+
+            let mut offsets = [u64::MAX; 2];
+            let mut nodes = [u64::MAX; 3];
+            assert!(!spqr_wide_bc_tree_bulk_export_u64(
+                tree,
+                offsets.as_mut_ptr(),
+                nodes.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            assert!(spqr_wide_bc_tree_bulk_export_u64(
+                tree,
+                offsets.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            assert_eq!(offsets, [0, 3]);
+            spqr_wide_bc_tree_free_u64(tree);
+        }
+    }
+
     fn tree_snapshot_u32(tree: &crate::SpqrTree) -> Vec<String> {
         fn wid(v: u32) -> u64 {
             if v == u32::MAX {
@@ -2744,6 +3167,71 @@ mod ffi64_tests {
             (4, &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]),
             (4, &[(0, 1), (1, 2), (2, 0), (0, 3), (3, 1)]),
             (4, &[(0, 1), (1, 2), (2, 0), (1, 3), (3, 2)]),
+            (
+                10,
+                &[
+                    (6, 7),
+                    (4, 5),
+                    (2, 3),
+                    (3, 4),
+                    (7, 8),
+                    (5, 8),
+                    (2, 4),
+                    (0, 9),
+                    (0, 1),
+                    (1, 5),
+                    (0, 3),
+                    (8, 9),
+                    (2, 6),
+                ],
+            ),
+            (
+                23,
+                &[
+                    (0, 9),
+                    (9, 1),
+                    (1, 10),
+                    (10, 2),
+                    (2, 11),
+                    (11, 3),
+                    (3, 4),
+                    (4, 5),
+                    (5, 6),
+                    (6, 12),
+                    (12, 7),
+                    (7, 8),
+                    (0, 13),
+                    (13, 8),
+                    (3, 5),
+                    (1, 14),
+                    (14, 2),
+                    (5, 2),
+                    (6, 15),
+                    (15, 7),
+                    (2, 16),
+                    (16, 3),
+                    (2, 7),
+                    (6, 1),
+                    (1, 5),
+                    (4, 17),
+                    (17, 6),
+                    (1, 4),
+                    (5, 0),
+                    (0, 18),
+                    (18, 8),
+                    (3, 7),
+                    (4, 19),
+                    (19, 6),
+                    (8, 3),
+                    (2, 20),
+                    (20, 3),
+                    (4, 21),
+                    (21, 6),
+                    (6, 0),
+                    (0, 22),
+                    (22, 1),
+                ],
+            ),
         ];
         for (case_idx, (n, edges)) in cases.iter().enumerate() {
             let mut g32 = crate::Graph::with_capacity(*n, edges.len());
@@ -2755,7 +3243,7 @@ mod ffi64_tests {
                 g64.add_edge(crate::wide::NodeId(u as u64), crate::wide::NodeId(v as u64));
             }
             let r32 = crate::build_spqr(&g32);
-            let r64 = crate::wide::build_spqr(&g64);
+            let r64 = crate::wide::build_spqr_releasing(&mut g64);
             assert_eq!(
                 r32.self_loops
                     .iter()
@@ -2790,6 +3278,10 @@ mod ffi64_tests {
             let src = [0u64, 1, 2];
             let dst = [1u64, 2, u32::MAX as u64 + 1];
             assert!(spqr_graph_from_arrays_u64(3, src.as_ptr(), dst.as_ptr(), 3).is_null());
+            assert!(
+                spqr_graph_from_arrays_u64(0, std::ptr::null(), std::ptr::null(), u64::MAX)
+                    .is_null()
+            );
         }
     }
 }

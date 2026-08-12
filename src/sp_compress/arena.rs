@@ -111,8 +111,7 @@ impl PNodeArena {
     }
 
     pub fn make_parallel(&mut self, u: NodeId, v: NodeId, kids: &[u32]) -> u32 {
-        let mut flat_kids = Vec::with_capacity(kids.len());
-        self.make_parallel_with_scratch(u, v, kids, &mut flat_kids)
+        self.make_parallel_spliced(u, v, kids)
     }
 
     pub fn make_parallel_with_scratch(
@@ -122,6 +121,12 @@ impl PNodeArena {
         kids: &[u32],
         flat_kids: &mut Vec<u32>,
     ) -> u32 {
+        // Some callers keep this buffer. Clearing it avoids copying the children of a flat P node
+        flat_kids.clear();
+        self.make_parallel_spliced(u, v, kids)
+    }
+
+    fn make_parallel_spliced(&mut self, u: NodeId, v: NodeId, kids: &[u32]) -> u32 {
         let id = self.pool.len() as u32;
         self.pool.push(PNode {
             kind: PK_PARALLEL,
@@ -135,62 +140,85 @@ impl PNodeArena {
             edge_id: INVALID_EDGE,
         });
 
-        flat_kids.clear();
-        flat_kids.reserve(kids.len());
+        let mut first = INVALID_PNODE;
+        let mut last = INVALID_PNODE;
         for &k in kids {
-            if self.pool[k as usize].kind == PK_PARALLEL {
-                let mut cc = self.pool[k as usize].left_kid;
-                while cc != INVALID_PNODE {
-                    flat_kids.push(cc);
-                    cc = self.pool[cc as usize].next;
-                }
+            let (kid_first, kid_last) = if self.pool[k as usize].kind == PK_PARALLEL {
+                let kid_first = self.pool[k as usize].left_kid;
+                let kid_last = self.pool[k as usize].right_kid;
                 self.pool[k as usize].alive = false;
                 self.pool[k as usize].left_kid = INVALID_PNODE;
                 self.pool[k as usize].right_kid = INVALID_PNODE;
+                (kid_first, kid_last)
             } else {
-                flat_kids.push(k);
+                // a live root is not in a sibling chain yet
+                self.pool[k as usize].prev = INVALID_PNODE;
+                self.pool[k as usize].next = INVALID_PNODE;
+                (k, k)
+            };
+
+            if kid_first == INVALID_PNODE {
+                continue;
             }
+            if first == INVALID_PNODE {
+                first = kid_first;
+            } else {
+                self.link_path_ends(last, kid_first);
+            }
+            last = kid_last;
         }
 
-        if flat_kids.is_empty() {
+        if first == INVALID_PNODE {
             self.pool[id as usize].alive = false;
             return id;
         }
 
-        self.pool[id as usize].left_kid = flat_kids[0];
-        self.pool[id as usize].right_kid = *flat_kids.last().unwrap();
-        for i in 0..flat_kids.len() {
-            let cur = flat_kids[i] as usize;
-            self.pool[cur].prev = if i == 0 {
-                INVALID_PNODE
-            } else {
-                flat_kids[i - 1]
-            };
-            self.pool[cur].next = if i + 1 == flat_kids.len() {
-                INVALID_PNODE
-            } else {
-                flat_kids[i + 1]
-            };
-        }
+        self.pool[id as usize].left_kid = first;
+        self.pool[id as usize].right_kid = last;
         id
     }
 
     pub fn reverse_series_children(&mut self, series_pnode: u32) {
-        let mut prev = INVALID_PNODE;
-        let mut cur = self.pool[series_pnode as usize].left_kid;
-        let old_first = cur;
-        let old_last = self.pool[series_pnode as usize].right_kid;
-        while cur != INVALID_PNODE {
-            let nxt = self.pool[cur as usize].next;
-            self.pool[cur as usize].next = prev;
-            self.pool[cur as usize].prev = nxt;
-            prev = cur;
-            cur = nxt;
-        }
         let n = &mut self.pool[series_pnode as usize];
-        n.left_kid = old_last;
-        n.right_kid = old_first;
+        std::mem::swap(&mut n.left_kid, &mut n.right_kid);
         std::mem::swap(&mut n.left, &mut n.right);
+    }
+
+    // The parent's left or right child sets the chain direction,
+    // so flipping a series never rewrites it
+    #[inline]
+    pub fn next_child(&self, parent: u32, previous: u32, current: u32) -> u32 {
+        if current == self.pool[parent as usize].right_kid {
+            return INVALID_PNODE;
+        }
+        let node = &self.pool[current as usize];
+        if node.prev != INVALID_PNODE && node.prev != previous {
+            node.prev
+        } else if node.next != INVALID_PNODE && node.next != previous {
+            node.next
+        } else {
+            INVALID_PNODE
+        }
+    }
+
+    fn link_path_ends(&mut self, left: u32, right: u32) {
+        debug_assert_ne!(left, INVALID_PNODE);
+        debug_assert_ne!(right, INVALID_PNODE);
+        debug_assert_ne!(left, right);
+
+        if self.pool[left as usize].next == INVALID_PNODE {
+            self.pool[left as usize].next = right;
+        } else {
+            debug_assert_eq!(self.pool[left as usize].prev, INVALID_PNODE);
+            self.pool[left as usize].prev = right;
+        }
+
+        if self.pool[right as usize].prev == INVALID_PNODE {
+            self.pool[right as usize].prev = left;
+        } else {
+            debug_assert_eq!(self.pool[right as usize].next, INVALID_PNODE);
+            self.pool[right as usize].next = left;
+        }
     }
 
     #[inline]
@@ -224,8 +252,7 @@ impl PNodeArena {
             let b_first = self.pool[kid_b as usize].left_kid;
             let b_last = self.pool[kid_b as usize].right_kid;
 
-            self.pool[a_last as usize].next = b_first;
-            self.pool[b_first as usize].prev = a_last;
+            self.link_path_ends(a_last, b_first);
 
             self.pool[kid_a as usize].right_kid = b_last;
             self.pool[kid_a as usize].left = left_endpoint;
@@ -239,9 +266,9 @@ impl PNodeArena {
 
         if a_is_series && !b_is_series {
             let a_last = self.pool[kid_a as usize].right_kid;
-            self.pool[a_last as usize].next = kid_b;
-            self.pool[kid_b as usize].prev = a_last;
+            self.pool[kid_b as usize].prev = INVALID_PNODE;
             self.pool[kid_b as usize].next = INVALID_PNODE;
+            self.link_path_ends(a_last, kid_b);
             self.pool[kid_a as usize].right_kid = kid_b;
             self.pool[kid_a as usize].left = left_endpoint;
             self.pool[kid_a as usize].right = right_endpoint;
@@ -250,9 +277,9 @@ impl PNodeArena {
 
         if !a_is_series && b_is_series {
             let b_first = self.pool[kid_b as usize].left_kid;
-            self.pool[b_first as usize].prev = kid_a;
-            self.pool[kid_a as usize].next = b_first;
             self.pool[kid_a as usize].prev = INVALID_PNODE;
+            self.pool[kid_a as usize].next = INVALID_PNODE;
+            self.link_path_ends(kid_a, b_first);
             self.pool[kid_b as usize].left_kid = kid_a;
             self.pool[kid_b as usize].left = left_endpoint;
             self.pool[kid_b as usize].right = right_endpoint;
@@ -276,6 +303,19 @@ impl Default for PNodeArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn children(arena: &PNodeArena, parent: u32) -> Vec<u32> {
+        let mut result = Vec::new();
+        let mut previous = INVALID_PNODE;
+        let mut current = arena.pool[parent as usize].left_kid;
+        while current != INVALID_PNODE {
+            result.push(current);
+            let next = arena.next_child(parent, previous, current);
+            previous = current;
+            current = next;
+        }
+        result
+    }
 
     #[test]
     fn make_atomic_basic() {
@@ -312,13 +352,7 @@ mod tests {
 
         assert!(!a.pool[p1 as usize].alive);
 
-        let mut count = 0;
-        let mut cur = a.pool[p2 as usize].left_kid;
-        while cur != INVALID_PNODE {
-            count += 1;
-            cur = a.pool[cur as usize].next;
-        }
-        assert_eq!(count, 3);
+        assert_eq!(children(&a, p2), vec![e1, e2, e3]);
     }
 
     #[test]
@@ -349,13 +383,7 @@ mod tests {
         assert_eq!(a.pool[s as usize].left, NodeId(0));
         assert_eq!(a.pool[s as usize].right, NodeId(3));
 
-        let mut count = 0;
-        let mut cur = a.pool[s as usize].left_kid;
-        while cur != INVALID_PNODE {
-            count += 1;
-            cur = a.pool[cur as usize].next;
-        }
-        assert_eq!(count, 3);
+        assert_eq!(children(&a, s), vec![e0, e1, e2]);
     }
 
     #[test]
@@ -372,5 +400,51 @@ mod tests {
 
         assert_eq!(a.pool[s as usize].left, NodeId(0));
         assert_eq!(a.pool[s as usize].right, NodeId(3));
+    }
+
+    #[test]
+    fn reversing_a_series_only_swaps_its_logical_ends() {
+        let mut a = PNodeArena::new();
+        let e0 = a.make_atomic(NodeId(0), NodeId(1), EdgeId(0));
+        let e1 = a.make_atomic(NodeId(1), NodeId(2), EdgeId(1));
+        let e2 = a.make_atomic(NodeId(2), NodeId(3), EdgeId(2));
+        let s = a.make_series_pair(NodeId(0), NodeId(2), e0, e1);
+        let s = a.combine_series(NodeId(2), NodeId(0), NodeId(3), s, e2);
+        let links: Vec<(u32, u32)> = [e0, e1, e2]
+            .iter()
+            .map(|&edge| {
+                let node = a.pool[edge as usize];
+                (node.prev, node.next)
+            })
+            .collect();
+
+        for _ in 0..10_001 {
+            a.reverse_series_children(s);
+        }
+
+        assert_eq!(children(&a, s), vec![e2, e1, e0]);
+        let links_after: Vec<(u32, u32)> = [e0, e1, e2]
+            .iter()
+            .map(|&edge| {
+                let node = a.pool[edge as usize];
+                (node.prev, node.next)
+            })
+            .collect();
+        assert_eq!(links_after, links);
+    }
+
+    #[test]
+    fn nested_parallel_nodes_are_spliced_without_changing_order() {
+        let mut a = PNodeArena::new();
+        let mut expected = Vec::new();
+        let first = a.make_atomic(NodeId(0), NodeId(1), EdgeId(0));
+        expected.push(first);
+        let mut root = first;
+        for edge_id in 1..4096 {
+            let edge = a.make_atomic(NodeId(0), NodeId(1), EdgeId(edge_id));
+            expected.push(edge);
+            root = a.make_parallel(NodeId(0), NodeId(1), &[root, edge]);
+        }
+        assert_eq!(children(&a, root), expected);
     }
 }

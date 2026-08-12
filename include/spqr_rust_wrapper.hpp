@@ -199,6 +199,22 @@ public:
         }
     }
 
+    RustSPQRResult(uint32_t n_nodes,
+                   const SpCompressInputEdge* edges,
+                   uint32_t edges_len,
+                   uint32_t max_original_edge_id,
+                   const uint8_t* contractible,
+                   uint32_t contractible_len,
+                   SpCompressStats* out_stats,
+                   SpCompressTimings* out_timings)
+        : result_(sp_compress_reconstruct_with_timings_ffi(
+              n_nodes, edges, edges_len, max_original_edge_id,
+              contractible, contractible_len, out_stats, out_timings)) {
+        if (!result_) {
+            throw std::runtime_error("sp_compress_reconstruct_with_timings_ffi failed");
+        }
+    }
+
     ~RustSPQRResult() {
         if (result_) spqr_result_free(result_);
     }

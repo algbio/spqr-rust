@@ -324,6 +324,7 @@ uint64_t spqr_get_fast_cycle_calls(void);
 
 void spqr_set_canonicalize_root_enabled(uint8_t enabled);
 uint8_t spqr_get_canonicalize_root_enabled(void);
+bool spqr_set_thread_count(uint32_t threads);
 
 // returns ID of first added node
 uint32_t spqr_graph_add_nodes(SpqrGraphFFI* graph, uint32_t count);

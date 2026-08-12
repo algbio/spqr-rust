@@ -111,6 +111,20 @@ impl<const HIGH_BITS: usize> PackedU32Tail<HIGH_BITS> {
         self.low.len()
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn get(&self, index: usize) -> u64 {
+        let word = index / Self::VALUES_PER_WORD;
+        let tail_start = self.low.len() - self.tail_len;
+        let high = if index < tail_start {
+            self.high[word]
+        } else {
+            self.tail
+        };
+        let shift = (index % Self::VALUES_PER_WORD) * HIGH_BITS;
+        self.low[index] as u64 | ((high >> shift & Self::HIGH_MASK) << 32)
+    }
+
     #[inline]
     fn last(&self) -> u64 {
         let high = if self.tail_len == 0 {
@@ -168,7 +182,7 @@ fn uses_narrow_dfs(max_value: u64, length: usize, high_bits: usize) -> bool {
     }
     let values = length as u128;
     let values_per_word = (64 / high_bits) as u128;
-    let narrow = values * 4 + values.div_ceil(values_per_word) * 8;
+    let narrow = values * 4 + (values + values_per_word - 1) / values_per_word * 8;
     values * 5 >= narrow && values * 5 - narrow >= NARROW_DFS_MIN_SAVINGS
 }
 
@@ -508,6 +522,21 @@ impl<'a> WideCsrGraph<'a> {
         )
     }
 
+    #[cfg(test)]
+    fn from_edge_arrays_with_workers(
+        num_nodes: u64,
+        src: &'a [u64],
+        dst: &'a [u64],
+        workers: usize,
+    ) -> Result<Self, WideBCTreeError> {
+        Self::from_columns(
+            num_nodes,
+            EdgeColumn::Plain(src),
+            EdgeColumn::Plain(dst),
+            workers,
+        )
+    }
+
     pub(crate) fn from_packed_edge_arrays(
         num_nodes: u64,
         src_low: &'a [u32],
@@ -678,6 +707,8 @@ impl<'a> WideCsrGraph<'a> {
                 if edge_start == edge_end {
                     continue;
                 }
+                let src = src;
+                let dst = dst;
                 let counts = &counts;
                 let first_invalid = &first_invalid;
                 let degree_overflow = &degree_overflow;
@@ -727,6 +758,8 @@ impl<'a> WideCsrGraph<'a> {
                     if edge_start == edge_end {
                         continue;
                     }
+                    let src = src;
+                    let dst = dst;
                     let counts = &counts;
                     let offsets = &offsets;
                     let edge_ids = &edge_ids;
@@ -765,6 +798,8 @@ impl<'a> WideCsrGraph<'a> {
                 if edge_start == edge_end {
                     continue;
                 }
+                let src = src;
+                let dst = dst;
                 let counts = &counts;
                 let offsets = &offsets;
                 let edge_ids = &edge_ids;
@@ -817,6 +852,8 @@ impl<'a> WideCsrGraph<'a> {
                 if edge_start == edge_end {
                     continue;
                 }
+                let src = src;
+                let dst = dst;
                 let counts = &counts;
                 scope.spawn(move || {
                     for edge_index in edge_start..edge_end {
@@ -846,6 +883,8 @@ impl<'a> WideCsrGraph<'a> {
                     if edge_start == edge_end {
                         continue;
                     }
+                    let src = src;
+                    let dst = dst;
                     let counts = &counts;
                     let edge_ids = &edge_ids;
                     scope.spawn(move || {
@@ -884,6 +923,8 @@ impl<'a> WideCsrGraph<'a> {
                 if edge_start == edge_end {
                     continue;
                 }
+                let src = src;
+                let dst = dst;
                 let counts = &counts;
                 let edge_ids = &edge_ids;
                 let high = &high;
@@ -1879,7 +1920,7 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
     fn extract_complete_packed_block(&mut self, tree_edge: u64) {
         let edge_start = self.total_block_edges();
         debug_assert!(self.blocks.is_empty());
-        debug_assert!(self.block_nodes_flat.as_ref().is_none_or(IdVec::is_empty));
+        debug_assert!(self.block_nodes_flat.as_ref().map_or(true, IdVec::is_empty));
         debug_assert_eq!(self.pending_block_nodes, 0);
         debug_assert_eq!(self.identity_node_prefix, 0);
         debug_assert_eq!(self.edge_stack.first(), Some(tree_edge));
@@ -1972,12 +2013,11 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
         let node_count = self.current_block_node_count(node_start) as usize;
         if self.block_nodes_flat.is_some() {
             for local_node in 0..node_count {
-                let node = {
-                    let Some(nodes) = self.block_nodes_flat.as_ref() else {
-                        unreachable!("missing BC-tree block nodes");
-                    };
-                    nodes.get(stored_start + local_node) as usize
-                };
+                let node = self
+                    .block_nodes_flat
+                    .as_ref()
+                    .expect("missing BC-tree block nodes")
+                    .get(stored_start + local_node) as usize;
                 self.clear_block_node(node);
             }
         } else {
@@ -2043,6 +2083,583 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
             is_cut: self.is_cut,
             num_nodes: self.graph.num_nodes,
             num_components: self.num_components,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge_sets(tree: &WideBCTree) -> Vec<Vec<u64>> {
+        let mut sets: Vec<Vec<u64>> = (0..tree.num_blocks())
+            .map(|block| {
+                let block = tree.block(block);
+                let mut edges = (block.edge_start..block.edge_start + block.edge_count)
+                    .map(|edge| tree.edge_at(edge as usize))
+                    .collect::<Vec<_>>();
+                edges.sort_unstable();
+                edges
+            })
+            .collect();
+        sets.sort_unstable();
+        sets
+    }
+
+    fn random_u64(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    fn component_count_without_node(
+        node_count: usize,
+        src: &[u64],
+        dst: &[u64],
+        removed: Option<usize>,
+    ) -> usize {
+        let mut seen = vec![false; node_count];
+        let mut components = 0;
+        for start in 0..node_count {
+            if seen[start] || removed == Some(start) {
+                continue;
+            }
+            components += 1;
+            seen[start] = true;
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                for (&u, &v) in src.iter().zip(dst) {
+                    let u = u as usize;
+                    let v = v as usize;
+                    let next = if u == node {
+                        v
+                    } else if v == node {
+                        u
+                    } else {
+                        continue;
+                    };
+                    if removed == Some(next) || seen[next] {
+                        continue;
+                    }
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        components
+    }
+
+    #[test]
+    fn triangle_is_one_block() {
+        let tree = WideBCTree::from_edge_arrays(3, &[0, 1, 2], &[1, 2, 0]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(tree.num_blocks(), 1);
+        assert!(tree.is_biconnected());
+        assert_eq!(tree.block_nodes(0).len(), 3);
+        assert_eq!(tree.block_edges(0), &[2, 1, 0]);
+        assert_eq!(edge_sets(&tree), vec![vec![0, 1, 2]]);
+    }
+
+    #[test]
+    fn packed_biconnected_block_keeps_implicit_nodes() {
+        let src = [0u64, 1, 2, 1];
+        let dst = [1u64, 2, 0, 1];
+        let src_low = src.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let tree =
+            WideBCTree::from_packed_edge_arrays(3, &src_low, &high, &dst_low, &high, 1).unwrap();
+
+        assert_eq!(tree.identity_node_prefix(), 3);
+        assert_eq!(tree.total_block_nodes(), 4);
+        assert_eq!(tree.block_node_offset(0), 0);
+        assert_eq!(tree.block_node_offset(1), 3);
+        assert_eq!(tree.block_node_offset(2), 4);
+        assert_eq!(
+            (0..4).map(|node| tree.node_at(node)).collect::<Vec<_>>(),
+            [0, 1, 2, 1]
+        );
+        let (low, high) = tree.nodes_flat_u40().unwrap();
+        assert_eq!(low, [1]);
+        assert_eq!(high, [0]);
+    }
+
+    #[test]
+    fn packed_complete_block_keeps_implicit_edges() {
+        let src = [0u64, 1, 2];
+        let dst = [1u64, 2, 0];
+        let src_low = src.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let tree =
+            WideBCTree::from_packed_edge_arrays(3, &src_low, &high, &dst_low, &high, 1).unwrap();
+
+        assert_eq!(tree.identity_node_prefix(), 3);
+        assert_eq!(tree.identity_edge_prefix(), 3);
+        assert_eq!(tree.total_block_edges(), 3);
+        assert_eq!(tree.block_edge_offset(0), 0);
+        assert_eq!(tree.block_edge_offset(1), 3);
+        assert_eq!(
+            (0..3).map(|edge| tree.edge_at(edge)).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        let (low, high) = tree.edges_flat_u40().unwrap();
+        assert!(low.is_empty());
+        assert!(high.is_empty());
+    }
+
+    #[test]
+    fn packed_complete_block_with_loop_keeps_explicit_edges() {
+        let src = [0u64, 0, 1, 2];
+        let dst = [1u64, 0, 2, 0];
+        let src_low = src.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let tree =
+            WideBCTree::from_packed_edge_arrays(3, &src_low, &high, &dst_low, &high, 1).unwrap();
+
+        assert_eq!(tree.identity_edge_prefix(), 0);
+        let mut edges = (0..tree.total_block_edges() as usize)
+            .map(|edge| tree.edge_at(edge))
+            .collect::<Vec<_>>();
+        edges.sort_unstable();
+        assert_eq!(edges, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn compact_blocks_keep_offsets() {
+        let src = [0u64, 1, 2, 2, 3, 4];
+        let dst = [1u64, 2, 0, 3, 4, 2];
+        let src_low = src.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let full =
+            WideBCTree::from_packed_edge_arrays(5, &src_low, &high, &dst_low, &high, 1).unwrap();
+        let compact =
+            WideBCTree::from_packed_edge_arrays_compact(5, &src_low, &high, &dst_low, &high, 1)
+                .unwrap();
+
+        assert_eq!(compact.blocks, full.blocks);
+        assert_eq!(compact.cut_vertices(), &[2]);
+        assert!(compact.block_nodes_flat.is_none());
+        assert_eq!(compact.total_block_nodes(), full.total_block_nodes());
+        assert_eq!(edge_sets(&compact), edge_sets(&full));
+    }
+
+    #[test]
+    fn biconnected_graph_with_a_loop_keeps_both_blocks() {
+        let tree = WideBCTree::from_edge_arrays(3, &[0, 1, 2, 1], &[1, 2, 0, 1]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(tree.num_blocks(), 2);
+        assert_eq!(tree.block_edges(0), &[2, 1, 0]);
+        assert_eq!(tree.block_edges(1), &[3]);
+        assert!(tree.cut_vertices().is_empty());
+    }
+
+    #[test]
+    fn root_with_multiple_children_keeps_separate_blocks() {
+        let tree = WideBCTree::from_edge_arrays(3, &[0, 0], &[1, 2]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(edge_sets(&tree), vec![vec![0], vec![1]]);
+        assert_eq!(tree.cut_vertices(), &[0]);
+    }
+
+    #[test]
+    fn packed_edge_columns_match_plain_columns() {
+        let src = [0u64, 1, 2];
+        let dst = [1u64, 2, 0];
+        let src_low = src.iter().map(|value| *value as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|value| *value as u32).collect::<Vec<_>>();
+        let src_high = vec![0u8; src.len()];
+        let dst_high = vec![0u8; dst.len()];
+        let plain = WideBCTree::from_edge_arrays(3, &src, &dst).unwrap();
+        let packed =
+            WideBCTree::from_packed_edge_arrays(3, &src_low, &src_high, &dst_low, &dst_high, 1)
+                .unwrap();
+        assert_eq!(edge_sets(&packed), edge_sets(&plain));
+        assert_eq!(packed.cut_vertices(), plain.cut_vertices());
+    }
+
+    #[test]
+    fn disconnected_graph_counts_isolates() {
+        let tree =
+            WideBCTree::from_edge_arrays(8, &[0, 1, 2, 3, 4, 5], &[1, 2, 0, 4, 5, 3]).unwrap();
+        assert_eq!(tree.num_components, 4);
+        assert_eq!(tree.num_blocks(), 2);
+        assert!(!tree.is_biconnected());
+        assert!(tree.cut_vertices().is_empty());
+    }
+
+    #[test]
+    fn parallel_edges_form_one_block() {
+        let tree = WideBCTree::from_edge_arrays(3, &[0, 0, 1, 1], &[1, 1, 2, 2]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(tree.num_blocks(), 2);
+        assert_eq!(edge_sets(&tree), vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(tree.cut_vertices(), &[1]);
+        assert!(tree.is_cut_vertex(1));
+    }
+
+    #[test]
+    fn loops_are_single_edge_blocks_without_changing_cuts() {
+        let tree = WideBCTree::from_edge_arrays(3, &[0, 0, 1, 1, 2], &[0, 1, 2, 1, 2]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(tree.num_blocks(), 5);
+        assert_eq!(
+            edge_sets(&tree),
+            vec![vec![0], vec![1], vec![2], vec![3], vec![4]]
+        );
+        assert_eq!(tree.cut_vertices(), &[1]);
+
+        for block in 0..tree.num_blocks() {
+            let edges = tree.block_edges(block);
+            if edges[0] == 0 || edges[0] == 3 || edges[0] == 4 {
+                assert_eq!(tree.block_nodes(block).len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn cyclic_tree_skips_bridges() {
+        let tree = WideBCTree::from_edge_arrays_cyclic(4, &[0, 1, 2], &[1, 2, 3]).unwrap();
+        assert_eq!(tree.num_components, 1);
+        assert_eq!(tree.num_blocks(), 0);
+        assert_eq!(tree.cut_vertices(), &[1, 2]);
+    }
+
+    #[test]
+    fn cyclic_blocks_keep_loops_parallel_edges_and_cuts() {
+        let src = [0, 0, 1, 2, 2, 4];
+        let dst = [1, 1, 2, 0, 3, 4];
+        let tree = WideBCTree::from_edge_arrays_cyclic(5, &src, &dst).unwrap();
+        assert_eq!(edge_sets(&tree), vec![vec![0, 1, 2, 3], vec![5]]);
+        assert_eq!(tree.cut_vertices(), &[2]);
+    }
+
+    #[test]
+    fn packed_compact_cyclic_matches_plain_cyclic() {
+        let src = [0u64, 0, 1, 2, 2, 3, 4, 4];
+        let dst = [1u64, 1, 2, 0, 3, 4, 2, 4];
+        let low_src = src.iter().map(|&node| node as u32).collect::<Vec<_>>();
+        let low_dst = dst.iter().map(|&node| node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let plain = WideBCTree::from_edge_arrays_cyclic(6, &src, &dst).unwrap();
+        let packed = WideBCTree::from_packed_edge_arrays_cyclic_compact(
+            6, &low_src, &high, &low_dst, &high, 1,
+        )
+        .unwrap();
+        assert_eq!(edge_sets(&packed), edge_sets(&plain));
+        assert_eq!(packed.cut_vertices(), plain.cut_vertices());
+        assert_eq!(packed.num_components, plain.num_components);
+    }
+
+    #[test]
+    fn cyclic_decomposition_matches_filtered_full_decomposition() {
+        let mut state = 37u64;
+        for case_index in 0..256 {
+            let node_count = 1 + (random_u64(&mut state) % 8) as usize;
+            let edge_count = (random_u64(&mut state) % 24) as usize;
+            let mut src = Vec::with_capacity(edge_count);
+            let mut dst = Vec::with_capacity(edge_count);
+            for _ in 0..edge_count {
+                src.push(random_u64(&mut state) % node_count as u64);
+                dst.push(random_u64(&mut state) % node_count as u64);
+            }
+            let full = WideBCTree::from_edge_arrays(node_count as u64, &src, &dst).unwrap();
+            let cyclic =
+                WideBCTree::from_edge_arrays_cyclic(node_count as u64, &src, &dst).unwrap();
+            let expected = edge_sets(&full)
+                .into_iter()
+                .filter(|edges| edges.len() > 1 || src[edges[0] as usize] == dst[edges[0] as usize])
+                .collect::<Vec<_>>();
+            assert_eq!(edge_sets(&cyclic), expected, "blocks in case {case_index}");
+            assert_eq!(
+                cyclic.cut_vertices(),
+                full.cut_vertices(),
+                "cuts in case {case_index}"
+            );
+            assert_eq!(
+                cyclic.num_components, full.num_components,
+                "components in case {case_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_path_uses_an_explicit_stack() {
+        let nodes = 20_000usize;
+        let src: Vec<u64> = (0..nodes - 1).map(|node| node as u64).collect();
+        let dst: Vec<u64> = (1..nodes).map(|node| node as u64).collect();
+        let tree = WideBCTree::from_edge_arrays(nodes as u64, &src, &dst).unwrap();
+        assert_eq!(tree.num_blocks(), nodes - 1);
+        assert_eq!(tree.num_cut_vertices(), nodes - 2);
+        assert_eq!(tree.num_components, 1);
+    }
+
+    #[test]
+    fn invalid_edge_endpoint_is_rejected() {
+        let src = [0, 1, 0, 2];
+        let dst = [1, 0, 1, 0];
+        let expected = WideBCTreeError::EndpointOutOfRange { edge: 3, node: 2 };
+        assert_eq!(
+            WideCsrGraph::from_edge_arrays_with_workers(2, &src, &dst, 1).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            WideCsrGraph::from_edge_arrays_with_workers(2, &src, &dst, 2).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn small_csr_keeps_the_sequential_path() {
+        assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES - 1, 32), 1);
+        assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES, 1), 1);
+        assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES, 32), 2);
+    }
+
+    #[test]
+    fn packed_csr_edge_ids_keep_the_high_bit() {
+        let cursors = [AtomicU64::new(0)];
+        let low: Vec<AtomicU32> = (0..2).map(|_| AtomicU32::new(0)).collect();
+        let high: Vec<AtomicU64> = (0..1).map(|_| AtomicU64::new(0)).collect();
+        write_atomic_adjacency_packed(&cursors, &low, &high, 0, (1u64 << 32) + 7);
+        write_atomic_adjacency_packed(&cursors, &low, &high, 0, 11);
+        let column = CsrColumn::AtomicPacked { low, high };
+        assert_eq!(column.get(0), (1u64 << 32) + 7);
+        assert_eq!(column.get(1), 11);
+    }
+
+    #[test]
+    fn ordered_csr_sorts_parallel_adjacency() {
+        let offsets = DenseU40::from_offsets(vec![0, 3, 5]);
+        let mut column =
+            CsrColumn::Atomic32([4, 1, 3, 2, 0].into_iter().map(AtomicU32::new).collect());
+        column.sort_adjacency(&offsets, 2, 2);
+        assert_eq!(
+            (0..column.len())
+                .map(|index| column.get(index))
+                .collect::<Vec<_>>(),
+            [1, 3, 4, 0, 2]
+        );
+    }
+
+    #[test]
+    fn ordered_packed_blocks_keep_explicit_edges() {
+        let src = [0u64, 1, 2];
+        let dst = [1u64, 2, 0];
+        let src_low = src.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let dst_low = dst.iter().map(|node| *node as u32).collect::<Vec<_>>();
+        let high = vec![0u8; src.len()];
+        let tree =
+            WideBCTree::from_packed_edge_arrays_ordered(3, &src_low, &high, &dst_low, &high, 1)
+                .unwrap();
+        assert_eq!(tree.identity_edge_prefix(), 0);
+        assert_eq!(tree.total_block_edges(), 3);
+    }
+
+    #[test]
+    fn packed_dfs_stack_keeps_wide_values() {
+        let mut stack = DfsStack::PackedU40 {
+            next: PackedU40::default(),
+            low: PackedU40::default(),
+        };
+        stack.push(DfsAncestor {
+            next: (1usize << 32) + 5,
+            low: (1u64 << 32) + 7,
+        });
+        let frame = stack.pop();
+        assert_eq!(frame.next, (1usize << 32) + 5);
+        assert_eq!(frame.low, (1u64 << 32) + 7);
+    }
+
+    #[test]
+    fn packed_u32_tails_keep_values_after_pop() {
+        let mut u33 = PackedU32Tail::<1>::default();
+        let mut u34 = PackedU32Tail::<2>::default();
+        let values33: Vec<u64> = (0..130)
+            .map(|index| ((index & 1) as u64) << 32 | index as u64)
+            .collect();
+        let values34: Vec<u64> = (0..130)
+            .map(|index| ((index & 3) as u64) << 32 | index as u64)
+            .collect();
+        for (index, &value) in values33.iter().enumerate() {
+            u33.push(value);
+            if (index + 1) % PackedU32Tail::<1>::VALUES_PER_WORD == 0 {
+                assert_eq!(u33.last(), value);
+            }
+        }
+        for (index, &value) in values34.iter().enumerate() {
+            u34.push(value);
+            if (index + 1) % PackedU32Tail::<2>::VALUES_PER_WORD == 0 {
+                assert_eq!(u34.last(), value);
+            }
+        }
+        for (index, &value) in values33.iter().enumerate() {
+            assert_eq!(u33.get(index), value);
+        }
+        for (index, &value) in values34.iter().enumerate() {
+            assert_eq!(u34.get(index), value);
+        }
+        for &value in values33.iter().rev() {
+            assert_eq!(u33.pop(), value);
+        }
+        for &value in values34.iter().rev() {
+            assert_eq!(u34.pop(), value);
+        }
+        u33.push((1u64 << 32) + 7);
+        u34.push((2u64 << 32) + 9);
+        assert_eq!(u33.pop(), (1u64 << 32) + 7);
+        assert_eq!(u34.pop(), (2u64 << 32) + 9);
+    }
+
+    #[test]
+    fn dfs_stack_uses_narrow_columns_only_for_large_graphs() {
+        assert!(!uses_narrow_dfs(U33_MAX, 3, 1));
+        assert!(!uses_narrow_dfs(U33_MAX, 1 << 20, 1));
+        assert!(uses_narrow_dfs(U33_MAX, 1usize << 32, 1));
+        assert!(uses_narrow_dfs(U34_MAX, 1usize << 32, 2));
+    }
+
+    #[test]
+    fn parallel_csr_matches_the_serial_decomposition() {
+        let node_count = 4_096usize;
+        let edge_count = 200_000usize;
+        let mut state = 101u64;
+        let mut src = Vec::with_capacity(edge_count);
+        let mut dst = Vec::with_capacity(edge_count);
+        for edge in 0..edge_count {
+            let u = random_u64(&mut state) % node_count as u64;
+            let v = if edge % 19 == 0 {
+                u
+            } else {
+                random_u64(&mut state) % node_count as u64
+            };
+            src.push(u);
+            dst.push(v);
+        }
+
+        let serial =
+            WideCsrGraph::from_edge_arrays_with_workers(node_count as u64, &src, &dst, 1).unwrap();
+        let expected_tree = WideBCTree::build(&serial);
+        let expected_edges = edge_sets(&expected_tree);
+
+        for workers in [2, 4, 8] {
+            for _ in 0..3 {
+                let parallel = WideCsrGraph::from_edge_arrays_with_workers(
+                    node_count as u64,
+                    &src,
+                    &dst,
+                    workers,
+                )
+                .unwrap();
+
+                let tree = WideBCTree::build(&parallel);
+                assert_eq!(tree.num_components, expected_tree.num_components);
+                assert_eq!(tree.cut_vertices(), expected_tree.cut_vertices());
+                assert_eq!(
+                    edge_sets(&tree),
+                    expected_edges,
+                    "blocks with {workers} workers"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matches_the_u32_bc_tree_on_small_multigraphs() {
+        let mut state = 7u64;
+        for case_index in 0..128 {
+            let node_count = 2 + (random_u64(&mut state) % 6) as usize;
+            let edge_count = 1 + (random_u64(&mut state) % 16) as usize;
+            let mut src = Vec::with_capacity(edge_count);
+            let mut dst = Vec::with_capacity(edge_count);
+            let mut graph = crate::Graph::with_capacity(node_count, edge_count);
+            graph.add_nodes_fast(node_count);
+
+            for _ in 0..edge_count {
+                let u = (random_u64(&mut state) % node_count as u64) as u32;
+                let mut v = (random_u64(&mut state) % node_count as u64) as u32;
+                if u == v {
+                    v = (v + 1) % node_count as u32;
+                }
+                src.push(u as u64);
+                dst.push(v as u64);
+                graph.add_edge(crate::NodeId(u), crate::NodeId(v));
+            }
+
+            let wide = WideBCTree::from_edge_arrays(node_count as u64, &src, &dst).unwrap();
+            let narrow = crate::BCTree::build(&graph);
+            let mut narrow_edges: Vec<Vec<u64>> = (0..narrow.num_blocks())
+                .map(|block| {
+                    let mut edges: Vec<u64> = narrow
+                        .block_edges(block)
+                        .iter()
+                        .map(|edge| edge.0 as u64)
+                        .collect();
+                    edges.sort_unstable();
+                    edges
+                })
+                .collect();
+            narrow_edges.sort_unstable();
+            let narrow_cuts: Vec<u64> = narrow
+                .cut_vertices()
+                .iter()
+                .map(|node| node.0 as u64)
+                .collect();
+
+            assert_eq!(
+                edge_sets(&wide),
+                narrow_edges,
+                "edge blocks in case {case_index}"
+            );
+            assert_eq!(
+                wide.cut_vertices(),
+                narrow_cuts,
+                "cut vertices in case {case_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn loops_keep_the_edge_partition_and_cut_vertices() {
+        let mut state = 19u64;
+        for case_index in 0..128 {
+            let node_count = 1 + (random_u64(&mut state) % 7) as usize;
+            let edge_count = (random_u64(&mut state) % 18) as usize;
+            let mut src = Vec::with_capacity(edge_count);
+            let mut dst = Vec::with_capacity(edge_count);
+            for _ in 0..edge_count {
+                src.push(random_u64(&mut state) % node_count as u64);
+                dst.push(random_u64(&mut state) % node_count as u64);
+            }
+
+            let tree = WideBCTree::from_edge_arrays(node_count as u64, &src, &dst).unwrap();
+            let mut edge_uses = vec![0u8; edge_count];
+            for block in 0..tree.num_blocks() {
+                for &edge in tree.block_edges(block) {
+                    edge_uses[edge as usize] += 1;
+                }
+            }
+            assert!(
+                edge_uses.iter().all(|&uses| uses == 1),
+                "edge partition in case {case_index}"
+            );
+
+            let initial_components = component_count_without_node(node_count, &src, &dst, None);
+            let expected_cuts: Vec<u64> = (0..node_count)
+                .filter(|&node| {
+                    component_count_without_node(node_count, &src, &dst, Some(node))
+                        > initial_components
+                })
+                .map(|node| node as u64)
+                .collect();
+            assert_eq!(
+                tree.cut_vertices(),
+                expected_cuts,
+                "cut vertices in case {case_index}"
+            );
         }
     }
 }

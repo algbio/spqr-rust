@@ -18,6 +18,18 @@ pub struct ReconstructTimings {
     pub t_canon_move_root_us: u64,
 }
 
+/// One SPQR tree edge, given by its two pole nodes in the block.
+/// A side flag is set when that side holds a P or R node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeparatorFactor {
+    pub first: u32,
+    pub second: u32,
+    pub child_has_internal_alt: u8,
+    pub parent_has_internal_alt: u8,
+    pub _padding: [u8; 2],
+}
+
 fn elapsed_us(t: Instant) -> u64 {
     t.elapsed().as_micros() as u64
 }
@@ -1496,6 +1508,175 @@ impl Builder {
     }
 }
 
+fn separator_factor_builder(result: &CompressAndSpqrResult) -> Option<Builder> {
+    if let Some(spqr) = &result.core_spqr {
+        if !spqr.tree.is_empty() && result.macro_tree.stats.fully_sp_reducible == 0 {
+            let core_node_inv = if result.core_node_inv.is_empty() {
+                &result.macro_tree.core_nodes
+            } else {
+                &result.core_node_inv
+            };
+            return Some(reconstruct_build_builder(
+                &spqr.tree,
+                &result.macro_tree,
+                core_node_inv,
+            ));
+        }
+    }
+
+    // same as reconstruct_fully_reducible_timed(), but stops before the last step
+    if result.macro_tree.core_edges.is_empty() {
+        return None;
+    }
+    debug_assert_eq!(result.macro_tree.core_edges.len(), 1);
+    let core_edge = result.macro_tree.core_edges[0];
+    if !child_is_macro(core_edge.child) {
+        return None;
+    }
+
+    let mut builder = Builder::new(result.macro_tree.stats.input_edges as usize);
+    expand_macro_root(
+        &mut builder,
+        &result.macro_tree,
+        child_as_macro(core_edge.child),
+        NodeId(core_edge.u),
+        NodeId(core_edge.v),
+    );
+    Some(builder)
+}
+
+/// Lists the separator of each SPQR tree edge, without building a second tree.
+pub fn separator_factors_from_compress_result(
+    result: &CompressAndSpqrResult,
+) -> Vec<SeparatorFactor> {
+    let Some(mut builder) = separator_factor_builder(result) else {
+        return Vec::new();
+    };
+    builder.normalize_in_place();
+
+    let node_count = builder.types.len();
+    if node_count < 2 {
+        return Vec::new();
+    }
+    let survives = |node: usize| builder.absorbed.get(node).copied().flatten().is_none();
+
+    // flat arrays with no heap allocation per node, and a valid block has one root
+    let survivor_count = (0..node_count).filter(|&node| survives(node)).count();
+    let mut child_offsets = vec![0usize; node_count + 1];
+    let mut roots = Vec::new();
+    for child in 0..node_count {
+        if !survives(child) {
+            continue;
+        }
+        let parent = builder.parents[child];
+        if parent.is_valid() && parent.idx() != child {
+            assert!(
+                survives(parent.idx()),
+                "normalized separator parent was absorbed"
+            );
+            child_offsets[parent.idx() + 1] += 1;
+        } else {
+            roots.push(child);
+        }
+    }
+    for node in 0..node_count {
+        child_offsets[node + 1] += child_offsets[node];
+    }
+    let mut children = vec![0usize; survivor_count.saturating_sub(roots.len())];
+    let mut cursor = child_offsets.clone();
+    for child in 0..node_count {
+        if !survives(child) {
+            continue;
+        }
+        let parent = builder.parents[child];
+        if parent.is_valid() && parent.idx() != child {
+            children[cursor[parent.idx()]] = child;
+            cursor[parent.idx()] += 1;
+        }
+    }
+
+    let mut order = Vec::with_capacity(survivor_count);
+    let mut stack = roots.clone();
+    while let Some(node) = stack.pop() {
+        order.push(node);
+        stack.extend_from_slice(&children[child_offsets[node]..child_offsets[node + 1]]);
+    }
+    assert_eq!(
+        order.len(),
+        survivor_count,
+        "normalized separator parent relation is not a forest"
+    );
+
+    let is_internal_alt =
+        |node: usize| matches!(builder.types[node], SpqrNodeType::P | SpqrNodeType::R);
+    let mut subtree_alt_count = vec![0u64; node_count];
+    for &node in order.iter().rev() {
+        let mut count = u64::from(is_internal_alt(node));
+        for &child in &children[child_offsets[node]..child_offsets[node + 1]] {
+            count = count
+                .checked_add(subtree_alt_count[child])
+                .expect("SPQR alternative-node count overflow");
+        }
+        subtree_alt_count[node] = count;
+    }
+
+    let mut component_alt_count = vec![0u64; node_count];
+    for &root in &roots {
+        let total = subtree_alt_count[root];
+        let mut component_stack = vec![root];
+        while let Some(node) = component_stack.pop() {
+            component_alt_count[node] = total;
+            component_stack
+                .extend_from_slice(&children[child_offsets[node]..child_offsets[node + 1]]);
+        }
+    }
+
+    let mut factors = Vec::with_capacity(survivor_count.saturating_sub(roots.len()));
+    for child in order {
+        let parent = builder.parents[child];
+        if !parent.is_valid() || parent.idx() == child {
+            continue;
+        }
+        let parent = parent.idx();
+        let boundary = builder.edges[child]
+            .iter()
+            .find(|edge| edge.twin_tree_node.is_valid() && edge.twin_tree_node.idx() == parent)
+            .expect("normalized SPQR child has no boundary edge to its parent");
+        let mapping = &builder.node_mapping[child];
+        let first = mapping
+            .get(boundary.src.idx())
+            .copied()
+            .expect("separator source is outside the child skeleton mapping");
+        let second = mapping
+            .get(boundary.dst.idx())
+            .copied()
+            .expect("separator target is outside the child skeleton mapping");
+        assert!(
+            first.is_valid() && second.is_valid(),
+            "separator has an invalid pole"
+        );
+        assert_ne!(first, second, "separator has identical poles");
+
+        let (first, second) = if first.0 <= second.0 {
+            (first.0, second.0)
+        } else {
+            (second.0, first.0)
+        };
+        let child_alt = subtree_alt_count[child];
+        let parent_alt = component_alt_count[child]
+            .checked_sub(child_alt)
+            .expect("separator subtree exceeds its SPQR component");
+        factors.push(SeparatorFactor {
+            first,
+            second,
+            child_has_internal_alt: u8::from(child_alt != 0),
+            parent_has_internal_alt: u8::from(parent_alt != 0),
+            _padding: [0; 2],
+        });
+    }
+    factors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1527,6 +1708,104 @@ mod tests {
             .collect()
     }
 
+    fn canonical_factor_rows(factors: &[SeparatorFactor]) -> Vec<(u32, u32, u8, u8)> {
+        let mut rows: Vec<_> = factors
+            .iter()
+            .map(|factor| {
+                let (left_alt, right_alt) =
+                    if factor.child_has_internal_alt <= factor.parent_has_internal_alt {
+                        (
+                            factor.child_has_internal_alt,
+                            factor.parent_has_internal_alt,
+                        )
+                    } else {
+                        (
+                            factor.parent_has_internal_alt,
+                            factor.child_has_internal_alt,
+                        )
+                    };
+                (factor.first, factor.second, left_alt, right_alt)
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn separator_factors_from_final_tree(tree: &SpqrTree) -> Vec<SeparatorFactor> {
+        let node_count = tree.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        let mut roots = Vec::new();
+        for child in 0..node_count {
+            let parent = tree.node_parents[child];
+            if parent.is_valid() && parent.idx() != child {
+                children[parent.idx()].push(child);
+            } else {
+                roots.push(child);
+            }
+        }
+
+        let mut order = Vec::with_capacity(node_count);
+        let mut stack = roots.clone();
+        while let Some(node) = stack.pop() {
+            order.push(node);
+            stack.extend(children[node].iter().copied());
+        }
+        assert_eq!(order.len(), node_count);
+
+        let mut subtree_alt_count = vec![0u64; node_count];
+        for &node in order.iter().rev() {
+            let mut count = u64::from(matches!(
+                tree.node_type(TreeNodeId(node as u32)),
+                SpqrNodeType::P | SpqrNodeType::R
+            ));
+            for &child in &children[node] {
+                count += subtree_alt_count[child];
+            }
+            subtree_alt_count[node] = count;
+        }
+        let mut component_alt_count = vec![0u64; node_count];
+        for &root in &roots {
+            let total = subtree_alt_count[root];
+            let mut component_stack = vec![root];
+            while let Some(node) = component_stack.pop() {
+                component_alt_count[node] = total;
+                component_stack.extend(children[node].iter().copied());
+            }
+        }
+
+        let mut factors = Vec::with_capacity(node_count.saturating_sub(roots.len()));
+        for child in order {
+            let parent = tree.node_parents[child];
+            if !parent.is_valid() || parent.idx() == child {
+                continue;
+            }
+            let child_id = TreeNodeId(child as u32);
+            let boundary = tree
+                .skeleton_edges_slice(child_id)
+                .iter()
+                .find(|edge| edge.twin_tree_node == parent)
+                .expect("final SPQR child has no boundary edge to its parent");
+            let mapping = tree.node_mapping_slice(child_id);
+            let first = mapping[boundary.src.idx()].0;
+            let second = mapping[boundary.dst.idx()].0;
+            let (first, second) = if first <= second {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let child_alt = subtree_alt_count[child];
+            let parent_alt = component_alt_count[child] - child_alt;
+            factors.push(SeparatorFactor {
+                first,
+                second,
+                child_has_internal_alt: u8::from(child_alt != 0),
+                parent_has_internal_alt: u8::from(parent_alt != 0),
+                _padding: [0; 2],
+            });
+        }
+        factors
+    }
+
     fn check_iso(name: &str, n: u32, edges: &[(u32, u32)], contractible: &[u32]) {
         let g = make_graph(n, edges);
         let t_direct = build_spqr(&g).tree;
@@ -1540,10 +1819,20 @@ mod tests {
 
         let result = compress_and_build_spqr_borrowed(n, &input_edges, &contr_mask);
 
+        let compact_factors = separator_factors_from_compress_result(&result);
+
         let t_recon = match &result.core_spqr {
             Some(spqr) => reconstruct(&spqr.tree, &result.macro_tree, &result.core_node_inv),
             None => reconstruct_fully_reducible(&result.macro_tree),
         };
+
+        let reconstructed_factors = separator_factors_from_final_tree(&t_recon);
+        assert_eq!(
+            canonical_factor_rows(&compact_factors),
+            canonical_factor_rows(&reconstructed_factors),
+            "Test '{}' produced different compact and reconstructed separator factors",
+            name
+        );
 
         let direct_canon = crate::sp_compress::iso::canonical_form(&t_direct);
         let recon_canon = crate::sp_compress::iso::canonical_form(&t_recon);

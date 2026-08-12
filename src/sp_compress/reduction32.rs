@@ -2,11 +2,10 @@ use crate::sp_compress::adj::{AdjStore, INVALID_ADJ};
 use crate::sp_compress::arena::{PNodeArena, INVALID_PNODE, PK_ATOMIC, PK_PARALLEL, PK_SERIES};
 use crate::sp_compress::pmap32::{make_pair_key, pair_first, pair_second, FlatPairMap, PairKey};
 use crate::sp_compress::types32::{
-    child_as_edge, child_as_macro, child_is_edge, child_is_macro, make_child_edge,
-    make_child_macro, ChildRef, CompressionResult, CoreEdge, SpNode, SpNodeId, SpTree,
-    SP_KIND_PARALLEL, SP_KIND_SERIES,
+    child_as_edge, child_as_macro, child_is_edge, make_child_edge, make_child_macro, ChildRef,
+    CompressionResult, CoreEdge, SpNode, SpNodeId, SpTree, SP_KIND_PARALLEL, SP_KIND_SERIES,
 };
-use crate::{EdgeId, NodeId};
+use crate::{stable_radix_sort_8bit, EdgeId, NodeId};
 
 #[derive(Clone, Copy, Debug)]
 struct WorkEdge {
@@ -19,6 +18,13 @@ struct WorkEdge {
 }
 
 const _: () = assert!(std::mem::size_of::<WorkEdge>() == 24);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MaterializedChildKey {
+    kind: u32,
+    first_edge: u32,
+    child: ChildRef,
+}
 
 #[inline(always)]
 fn work_deactivate(w: &mut WorkEdge) {
@@ -258,6 +264,9 @@ pub fn compress_borrowed(
 
     let mut mat_stack: Vec<(u32, u8)> = Vec::with_capacity(64);
     let mut mat_resolved: Vec<ChildRef> = Vec::with_capacity(64);
+    let mut mat_sort_keys: Vec<MaterializedChildKey> = Vec::with_capacity(64);
+    let mut mat_sort_scratch: Vec<MaterializedChildKey> = Vec::with_capacity(64);
+    let mut macro_first_edges: Vec<EdgeId> = Vec::with_capacity(64);
 
     for i in 0..edges.len() {
         let (epn, mut ce_u, mut ce_v) = {
@@ -278,6 +287,9 @@ pub fn compress_borrowed(
             &mut tree,
             &mut mat_stack,
             &mut mat_resolved,
+            &mut mat_sort_keys,
+            &mut mat_sort_scratch,
+            &mut macro_first_edges,
         );
 
         if ce_u.0 > ce_v.0 {
@@ -297,13 +309,9 @@ pub fn compress_borrowed(
     let _ = std::mem::take(&mut node_in_dirty);
     let _ = std::mem::take(&mut pair_dirty);
 
-    canonize_series_orientation(&mut tree);
+    canonize_series_orientation(&mut tree, &mut macro_first_edges);
 
-    tree.core_edges.sort_unstable_by(|a, b| {
-        a.u.cmp(&b.u)
-            .then(a.v.cmp(&b.v))
-            .then(a.child.cmp(&b.child))
-    });
+    radix_sort_core_edges(&mut tree.core_edges);
 
     for v_idx in 0..n_nodes {
         if (node_used[v_idx >> 6] & (1u64 << (v_idx & 63))) != 0 {
@@ -334,6 +342,26 @@ pub fn compress_borrowed(
         success: true,
         error_message: None,
     }
+}
+
+fn radix_sort_core_edges(edges: &mut [CoreEdge]) {
+    if edges.len() < 2 {
+        return;
+    }
+
+    let mut scratch = vec![CoreEdge::default(); edges.len()];
+    // least significant byte first gives the same (u, v, child) order as a comparison sort
+    stable_radix_sort_8bit(edges, &mut scratch, 12, core_edge_radix_byte);
+}
+
+#[inline(always)]
+fn core_edge_radix_byte(edge: &CoreEdge, pass: usize) -> usize {
+    let (key, byte) = match pass {
+        0..=3 => (edge.child, pass),
+        4..=7 => (edge.v, pass - 4),
+        _ => (edge.u, pass - 8),
+    };
+    ((key >> (byte * 8)) & 0xff) as usize
 }
 
 #[inline(always)]
@@ -464,6 +492,9 @@ fn materialize(
     tree: &mut SpTree,
     mat_stack: &mut Vec<(u32, u8)>,
     mat_resolved: &mut Vec<ChildRef>,
+    mat_sort_keys: &mut Vec<MaterializedChildKey>,
+    mat_sort_scratch: &mut Vec<MaterializedChildKey>,
+    macro_first_edges: &mut Vec<EdgeId>,
 ) -> ChildRef {
     mat_stack.clear();
     mat_stack.push((root_pnode, 0));
@@ -483,71 +514,51 @@ fn materialize(
 
         if phase == 0 {
             mat_stack.last_mut().unwrap().1 = 1;
+            let mut previous = INVALID_PNODE;
             let mut c = left_kid;
             while c != INVALID_PNODE {
                 mat_stack.push((c, 0));
-                c = arena.pool[c as usize].next;
+                let next = arena.next_child(p, previous, c);
+                previous = c;
+                c = next;
             }
             continue;
         }
 
         mat_resolved.clear();
+        let mut previous = INVALID_PNODE;
         let mut c = left_kid;
         while c != INVALID_PNODE {
+            let next = arena.next_child(p, previous, c);
             let cn = &arena.pool[c as usize];
-            let next = cn.next;
             if cn.kind == PK_ATOMIC {
                 mat_resolved.push(make_child_edge(cn.edge_id));
             } else {
                 let mm: SpNodeId = cn.edge_id.0;
                 mat_resolved.push(make_child_macro(mm));
             }
+            previous = c;
             c = next;
         }
 
-        if kind == PK_PARALLEL {
-            let macros_snapshot: &[SpNode] = &tree.macros;
-            let children_snapshot: &[ChildRef] = &tree.children;
-            mat_resolved.sort_unstable_by(|&ra, &rb| {
-                let ka: u32 = if child_is_edge(ra) {
+        if kind == PK_PARALLEL && mat_resolved.len() > 1 {
+            mat_sort_keys.clear();
+            mat_sort_keys.reserve(mat_resolved.len());
+            for &child in mat_resolved.iter() {
+                let child_kind = if child_is_edge(child) {
                     0
                 } else {
-                    macros_snapshot[child_as_macro(ra) as usize].kind as u32
+                    tree.macros[child_as_macro(child) as usize].kind as u32
                 };
-                let kb: u32 = if child_is_edge(rb) {
-                    0
-                } else {
-                    macros_snapshot[child_as_macro(rb) as usize].kind as u32
-                };
-                if ka != kb {
-                    return ka.cmp(&kb);
-                }
-
-                let first_edge_of = |r: ChildRef| -> EdgeId {
-                    if child_is_edge(r) {
-                        return child_as_edge(r);
-                    }
-                    let mut cur = r;
-                    while child_is_macro(cur) {
-                        let m = &macros_snapshot[child_as_macro(cur) as usize];
-                        if m.children_count == 0 {
-                            return EdgeId::INVALID;
-                        }
-                        cur = children_snapshot[m.children_offset as usize];
-                    }
-                    if child_is_edge(cur) {
-                        child_as_edge(cur)
-                    } else {
-                        EdgeId::INVALID
-                    }
-                };
-                let ea = first_edge_of(ra);
-                let eb = first_edge_of(rb);
-                if ea != eb {
-                    return ea.cmp(&eb);
-                }
-                ra.cmp(&rb)
-            });
+                mat_sort_keys.push(MaterializedChildKey {
+                    kind: child_kind,
+                    first_edge: child_first_edge_id(macro_first_edges, child).0,
+                    child,
+                });
+            }
+            radix_sort_materialized_children(mat_sort_keys, mat_sort_scratch);
+            mat_resolved.clear();
+            mat_resolved.extend(mat_sort_keys.iter().map(|key| key.child));
         }
 
         let children_offset = tree.children.len() as u32;
@@ -570,6 +581,12 @@ fn materialize(
 
         let new_mid = tree.macros.len() as SpNodeId;
         tree.macros.push(m);
+        let first_edge = mat_resolved
+            .first()
+            .map(|&child| child_first_edge_id(macro_first_edges, child))
+            .unwrap_or(EdgeId::INVALID);
+        debug_assert_eq!(new_mid as usize, macro_first_edges.len());
+        macro_first_edges.push(first_edge);
 
         arena.pool[p as usize].edge_id = EdgeId(new_mid);
 
@@ -583,60 +600,171 @@ fn materialize(
     make_child_macro(root.edge_id.0)
 }
 
-fn canonize_series_orientation(tree: &mut SpTree) {
-    fn child_first_edge_id(tree: &SpTree, c: ChildRef) -> EdgeId {
-        if child_is_edge(c) {
-            return child_as_edge(c);
-        }
-        let mut cur_macro = child_as_macro(c);
-        loop {
-            let m = tree.macros[cur_macro as usize];
-            if m.children_count == 0 {
-                return EdgeId::INVALID;
-            }
-            let first = tree.children[m.children_offset as usize];
-            if child_is_edge(first) {
-                return child_as_edge(first);
-            }
-            cur_macro = child_as_macro(first);
-        }
+#[inline(always)]
+fn child_first_edge_id(macro_first_edges: &[EdgeId], child: ChildRef) -> EdgeId {
+    if child_is_edge(child) {
+        child_as_edge(child)
+    } else {
+        macro_first_edges
+            .get(child_as_macro(child) as usize)
+            .copied()
+            .unwrap_or(EdgeId::INVALID)
     }
+}
+
+fn radix_sort_materialized_children(
+    keys: &mut [MaterializedChildKey],
+    scratch: &mut Vec<MaterializedChildKey>,
+) {
+    if keys.len() < 2 {
+        return;
+    }
+    scratch.resize(keys.len(), MaterializedChildKey::default());
+    stable_radix_sort_8bit(
+        keys,
+        scratch.as_mut_slice(),
+        12,
+        materialized_child_radix_byte,
+    );
+}
+
+#[inline(always)]
+fn materialized_child_radix_byte(key: &MaterializedChildKey, pass: usize) -> usize {
+    let (word, byte) = match pass {
+        0..=3 => (key.child, pass),
+        4..=7 => (key.first_edge, pass - 4),
+        _ => (key.kind, pass - 8),
+    };
+    ((word >> (byte * 8)) & 0xff) as usize
+}
+
+fn canonize_series_orientation(tree: &mut SpTree, macro_first_edges: &mut [EdgeId]) {
+    debug_assert_eq!(tree.macros.len(), macro_first_edges.len());
 
     for mid in 0..tree.macros.len() {
         let m = tree.macros[mid];
-        if m.kind != SP_KIND_SERIES {
-            continue;
-        }
-
-        let reverse_it = match m.left.cmp(&m.right) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => {
-                if m.children_count >= 2 {
-                    let first_child = tree.children[m.children_offset as usize];
-                    let last_child =
-                        tree.children[(m.children_offset + m.children_count - 1) as usize];
-                    let ef = child_first_edge_id(tree, first_child);
-                    let el = child_first_edge_id(tree, last_child);
-                    el < ef
-                } else {
-                    false
+        if m.kind == SP_KIND_SERIES {
+            let reverse_it = match m.left.cmp(&m.right) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => {
+                    if m.children_count >= 2 {
+                        let first_child = tree.children[m.children_offset as usize];
+                        let last_child =
+                            tree.children[(m.children_offset + m.children_count - 1) as usize];
+                        let ef = child_first_edge_id(macro_first_edges, first_child);
+                        let el = child_first_edge_id(macro_first_edges, last_child);
+                        el < ef
+                    } else {
+                        false
+                    }
                 }
-            }
-            std::cmp::Ordering::Less => false,
-        };
+                std::cmp::Ordering::Less => false,
+            };
 
-        if reverse_it {
-            let off = m.children_offset as usize;
-            let cnt = m.children_count as usize;
-            let mut a = 0;
-            let mut b = cnt - 1;
-            while a < b {
-                tree.children.swap(off + a, off + b);
-                a += 1;
-                b -= 1;
+            if reverse_it {
+                let off = m.children_offset as usize;
+                let cnt = m.children_count as usize;
+                let mut a = 0;
+                let mut b = cnt - 1;
+                while a < b {
+                    tree.children.swap(off + a, off + b);
+                    a += 1;
+                    b -= 1;
+                }
+                let mref = &mut tree.macros[mid];
+                std::mem::swap(&mut mref.left, &mut mref.right);
             }
-            let mref = &mut tree.macros[mid];
-            std::mem::swap(&mut mref.left, &mut mref.right);
         }
+
+        macro_first_edges[mid] = if m.children_count == 0 {
+            EdgeId::INVALID
+        } else {
+            let first_child = tree.children[m.children_offset as usize];
+            child_first_edge_id(macro_first_edges, first_child)
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_child_radix_matches_the_previous_tuple_order() {
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut keys = Vec::new();
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            keys.push(MaterializedChildKey {
+                kind: (state as u32) % 3,
+                first_edge: (state >> 32) as u32,
+                child: state.rotate_left(19) as u32,
+            });
+        }
+        let mut expected: Vec<(u32, u32, u32)> = keys
+            .iter()
+            .map(|key| (key.kind, key.first_edge, key.child))
+            .collect();
+        expected.sort_unstable();
+
+        let mut scratch = Vec::new();
+        radix_sort_materialized_children(&mut keys, &mut scratch);
+
+        let got: Vec<(u32, u32, u32)> = keys
+            .iter()
+            .map(|key| (key.kind, key.first_edge, key.child))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn core_edge_radix_matches_lexicographic_order() {
+        let mut edges = vec![
+            CoreEdge {
+                u: u32::MAX,
+                v: 0,
+                child: 7,
+            },
+            CoreEdge {
+                u: 1,
+                v: 0x0100,
+                child: 0,
+            },
+            CoreEdge {
+                u: 0,
+                v: u32::MAX,
+                child: u32::MAX,
+            },
+            CoreEdge {
+                u: 1,
+                v: 0,
+                child: u32::MAX,
+            },
+            CoreEdge {
+                u: 1,
+                v: 0,
+                child: 1,
+            },
+            CoreEdge {
+                u: 1,
+                v: 0,
+                child: 0,
+            },
+            CoreEdge {
+                u: 1,
+                v: 0,
+                child: 0,
+            },
+        ];
+        let mut expected: Vec<(u32, u32, u32)> =
+            edges.iter().map(|e| (e.u, e.v, e.child)).collect();
+        expected.sort_unstable();
+
+        radix_sort_core_edges(&mut edges);
+
+        let got: Vec<(u32, u32, u32)> = edges.iter().map(|e| (e.u, e.v, e.child)).collect();
+        assert_eq!(got, expected);
     }
 }

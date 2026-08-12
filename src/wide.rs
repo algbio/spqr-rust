@@ -174,8 +174,6 @@ enum NodeColumn {
     Wide(Vec<u64>),
 }
 
-pub(crate) type PackedEdgeParts<'a> = (&'a [u32], &'a [u8], &'a [u32], &'a [u8]);
-
 impl NodeColumn {
     fn worth_shrinking(len: usize, capacity: usize, unused_bytes: u128) -> bool {
         (len as u128) * 4 <= (capacity as u128) * 3 && unused_bytes >= WORK_GRAPH_SHRINK_MIN_SAVINGS
@@ -383,7 +381,7 @@ impl NodeColumn {
         }
     }
 
-    fn split_packed_parts(&self) -> Option<PackedEdgeParts<'_>> {
+    fn split_packed_parts(&self) -> Option<(&[u32], &[u8], &[u32], &[u8])> {
         match self {
             Self::SplitPacked {
                 source_low,
@@ -586,7 +584,9 @@ impl Clone for NextColumn {
 impl NextColumn {
     fn with_capacity(num_edges: usize) -> Self {
         let capacity = num_edges.checked_mul(2).expect("wide graph is too large");
-        if capacity as u64 > NEXT_PACKED_MAX || capacity <= u32::MAX as usize {
+        if capacity as u64 > NEXT_PACKED_MAX {
+            Self::Plain(Vec::with_capacity(capacity))
+        } else if capacity <= u32::MAX as usize {
             Self::Plain(Vec::with_capacity(capacity))
         } else {
             Self::Packed {
@@ -984,7 +984,7 @@ impl PackedI40Column {
     #[inline(always)]
     fn encode(value: i64) -> u64 {
         assert!(
-            (-(1i64 << 39)..(1i64 << 39)).contains(&value),
+            value >= -(1i64 << 39) && value < (1i64 << 39),
             "value does not fit in a signed 40-bit column"
         );
         (value as u64) & U40_MAX
@@ -1090,14 +1090,16 @@ impl CountColumn {
                     .expect("missing count overflow value");
             }
             self.values[index] = value as u8;
-        } else if self.values[index] == Self::OVERFLOW {
-            *self
-                .overflow
-                .get_mut(&index)
-                .expect("missing count overflow value") = value;
         } else {
-            self.values[index] = Self::OVERFLOW;
-            self.overflow.insert(index, value);
+            if self.values[index] == Self::OVERFLOW {
+                *self
+                    .overflow
+                    .get_mut(&index)
+                    .expect("missing count overflow value") = value;
+            } else {
+                self.values[index] = Self::OVERFLOW;
+                self.overflow.insert(index, value);
+            }
         }
     }
 
@@ -1544,7 +1546,7 @@ impl Graph {
         self.targets.packed_parts()
     }
 
-    pub(crate) fn split_packed_edge_storage(&self) -> Option<PackedEdgeParts<'_>> {
+    pub(crate) fn split_packed_edge_storage(&self) -> Option<(&[u32], &[u8], &[u32], &[u8])> {
         self.targets.split_packed_parts()
     }
 
@@ -1759,7 +1761,7 @@ fn build_wide_adjacency<T: TargetColumn + ?Sized>(
     node_count: usize,
     targets: &T,
 ) -> Option<(HeadColumn, NextColumn)> {
-    if !targets.len().is_multiple_of(2) {
+    if targets.len() % 2 != 0 {
         return None;
     }
     let edge_count = targets.len() / 2;
@@ -1806,9 +1808,7 @@ fn build_wide_adjacency<T: TargetColumn + ?Sized>(
                     let edge_start = chunk_index * edge_chunk_len;
                     let atomic_heads = &atomic_heads;
                     scope.spawn(move || {
-                        let (pair_chunks, remainder) = next_chunk.as_chunks_mut::<2>();
-                        debug_assert!(remainder.is_empty());
-                        for (offset, pair_next) in pair_chunks.iter_mut().enumerate() {
+                        for (offset, pair_next) in next_chunk.chunks_exact_mut(2).enumerate() {
                             let first = (edge_start + offset) * 2;
                             let dst = targets.get(first);
                             let src = targets.get(first + 1);
@@ -1832,9 +1832,7 @@ fn build_wide_adjacency<T: TargetColumn + ?Sized>(
                     let atomic_heads = &atomic_heads;
                     let high = &high;
                     scope.spawn(move || {
-                        let (pair_chunks, remainder) = next_chunk.as_chunks_mut::<2>();
-                        debug_assert!(remainder.is_empty());
-                        for (offset, pair_next) in pair_chunks.iter_mut().enumerate() {
+                        for (offset, pair_next) in next_chunk.chunks_exact_mut(2).enumerate() {
                             let first = (edge_start + offset) * 2;
                             let dst = targets.get(first);
                             let src = targets.get(first + 1);
@@ -1912,7 +1910,7 @@ fn build_wide_adjacency<T: TargetColumn + ?Sized>(
 trait GraphAccess: Deref<Target = Graph> {
     #[inline(always)]
     fn as_graph(&self) -> &Graph {
-        self
+        &**self
     }
 
     fn release_adjacency(&mut self);
@@ -2852,10 +2850,12 @@ impl<E: SkeletonEdgeStorage, M: NodeMappingStorage, const TRACK_EDGE_MAPPING: bo
 
     #[inline(always)]
     fn push_edge(&mut self, tid: TreeNodeId, edge: SkeletonEdge) {
-        if edge.real_edge.is_valid() && TRACK_EDGE_MAPPING {
-            self.edge_to_tree_node[edge.real_edge.idx()] = tid;
-            let minimum = &mut self.min_real_per_node[tid.idx()];
-            *minimum = (*minimum).min(edge.real_edge.0);
+        if edge.real_edge.is_valid() {
+            if TRACK_EDGE_MAPPING {
+                self.edge_to_tree_node[edge.real_edge.idx()] = tid;
+                let minimum = &mut self.min_real_per_node[tid.idx()];
+                *minimum = (*minimum).min(edge.real_edge.0);
+            }
         }
         self.skeleton_edges.push(edge);
     }
@@ -3039,10 +3039,170 @@ impl From<Vec<StackEdge>> for StackEdges {
 }
 
 impl StackEdges {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(edges) => edges.len(),
+            Self::Packed(edges) => edges.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> StackEdge {
+        match self {
+            Self::Plain(edges) => edges[index],
+            Self::Packed(edges) => edges[index].unpack(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, edge: StackEdge) {
+        match self {
+            Self::Plain(edges) => edges.push(edge),
+            Self::Packed(edges) if PackedStackEdge::fits(edge) => {
+                edges.push(PackedStackEdge::pack(edge));
+            }
+            Self::Packed(_) => {
+                let mut plain = self.take_plain();
+                plain.push(edge);
+                *self = Self::Plain(plain);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn swap_remove(&mut self, index: usize) -> StackEdge {
+        match self {
+            Self::Plain(edges) => edges.swap_remove(index),
+            Self::Packed(edges) => edges.swap_remove(index).unpack(),
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&StackEdge) -> bool) {
+        match self {
+            Self::Plain(edges) => edges.retain(keep),
+            Self::Packed(edges) => edges.retain(|edge| keep(&edge.unpack())),
+        }
+    }
+
+    fn map_in_place(&mut self, mut map: impl FnMut(StackEdge) -> StackEdge) {
+        match self {
+            Self::Plain(edges) => {
+                for edge in edges {
+                    *edge = map(*edge);
+                }
+            }
+            Self::Packed(edges) => {
+                let mut overflow = None;
+                for (index, edge) in edges.iter_mut().enumerate() {
+                    let mapped = map(edge.unpack());
+                    if !PackedStackEdge::fits(mapped) {
+                        overflow = Some((index, mapped));
+                        break;
+                    }
+                    *edge = PackedStackEdge::pack(mapped);
+                }
+                if let Some((index, mapped)) = overflow {
+                    let packed = match std::mem::take(self) {
+                        Self::Packed(edges) => edges,
+                        Self::Plain(_) => unreachable!(),
+                    };
+                    let mut plain = packed
+                        .into_iter()
+                        .map(PackedStackEdge::unpack)
+                        .collect::<Vec<_>>();
+                    plain[index] = mapped;
+                    for edge in &mut plain[index + 1..] {
+                        *edge = map(*edge);
+                    }
+                    *self = Self::Plain(plain);
+                }
+            }
+        }
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        let right = std::mem::take(other);
+        match (std::mem::take(self), right) {
+            (Self::Plain(mut left), Self::Plain(mut right)) => {
+                left.append(&mut right);
+                *self = Self::Plain(left);
+            }
+            (Self::Packed(mut left), Self::Packed(mut right)) => {
+                left.append(&mut right);
+                *self = Self::Packed(left);
+            }
+            (Self::Plain(mut left), Self::Packed(right)) => {
+                left.extend(right.into_iter().map(PackedStackEdge::unpack));
+                *self = Self::Plain(left);
+            }
+            (Self::Packed(left), Self::Plain(mut right)) => {
+                if right.iter().copied().all(PackedStackEdge::fits) {
+                    let mut packed = left;
+                    packed.extend(right.drain(..).map(PackedStackEdge::pack));
+                    *self = Self::Packed(packed);
+                } else {
+                    let mut plain = left
+                        .into_iter()
+                        .map(PackedStackEdge::unpack)
+                        .collect::<Vec<_>>();
+                    plain.append(&mut right);
+                    *self = Self::Plain(plain);
+                }
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        let should_pack = match self {
+            Self::Plain(edges) => {
+                edges.len() >= STACK_EDGE_PACK_MIN
+                    && edges.iter().copied().all(PackedStackEdge::fits)
+            }
+            Self::Packed(_) => false,
+        };
+        if should_pack {
+            let plain = self.take_plain();
+            *self = Self::Packed(plain.into_iter().map(PackedStackEdge::pack).collect());
+        }
+    }
+
     fn take_plain(&mut self) -> Vec<StackEdge> {
         match std::mem::take(self) {
             Self::Plain(edges) => edges,
             Self::Packed(edges) => edges.into_iter().map(PackedStackEdge::unpack).collect(),
+        }
+    }
+
+    #[inline(always)]
+    fn for_each(&self, mut visit: impl FnMut(StackEdge)) {
+        match self {
+            Self::Plain(edges) => {
+                for &edge in edges {
+                    visit(edge);
+                }
+            }
+            Self::Packed(edges) => {
+                for &edge in edges {
+                    visit(edge.unpack());
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn for_each_indexed(&self, mut visit: impl FnMut(usize, StackEdge)) {
+        match self {
+            Self::Plain(edges) => {
+                for (index, &edge) in edges.iter().enumerate() {
+                    visit(index, edge);
+                }
+            }
+            Self::Packed(edges) => {
+                for (index, &edge) in edges.iter().enumerate() {
+                    visit(index, edge.unpack());
+                }
+            }
         }
     }
 }
@@ -3163,166 +3323,52 @@ impl ComponentEdges for StackEdges {
 
     #[inline(always)]
     fn len(&self) -> usize {
-        match self {
-            Self::Plain(edges) => edges.len(),
-            Self::Packed(edges) => edges.len(),
-        }
+        Self::len(self)
     }
 
     #[inline(always)]
     fn get(&self, index: usize) -> StackEdge {
-        match self {
-            Self::Plain(edges) => edges[index],
-            Self::Packed(edges) => edges[index].unpack(),
-        }
+        Self::get(self, index)
     }
 
     #[inline(always)]
     fn push(&mut self, edge: StackEdge) {
-        match self {
-            Self::Plain(edges) => edges.push(edge),
-            Self::Packed(edges) if PackedStackEdge::fits(edge) => {
-                edges.push(PackedStackEdge::pack(edge));
-            }
-            Self::Packed(_) => {
-                let mut plain = self.take_plain();
-                plain.push(edge);
-                *self = Self::Plain(plain);
-            }
-        }
+        Self::push(self, edge);
     }
 
     #[inline(always)]
     fn swap_remove(&mut self, index: usize) -> StackEdge {
-        match self {
-            Self::Plain(edges) => edges.swap_remove(index),
-            Self::Packed(edges) => edges.swap_remove(index).unpack(),
-        }
+        Self::swap_remove(self, index)
     }
 
     #[inline(always)]
-    fn retain(&mut self, mut keep: impl FnMut(&StackEdge) -> bool) {
-        match self {
-            Self::Plain(edges) => edges.retain(keep),
-            Self::Packed(edges) => edges.retain(|edge| keep(&edge.unpack())),
-        }
+    fn retain(&mut self, keep: impl FnMut(&StackEdge) -> bool) {
+        Self::retain(self, keep);
     }
 
     #[inline(always)]
-    fn map_in_place(&mut self, mut map: impl FnMut(StackEdge) -> StackEdge) {
-        match self {
-            Self::Plain(edges) => {
-                for edge in edges {
-                    *edge = map(*edge);
-                }
-            }
-            Self::Packed(edges) => {
-                let mut overflow = None;
-                for (index, edge) in edges.iter_mut().enumerate() {
-                    let mapped = map(edge.unpack());
-                    if !PackedStackEdge::fits(mapped) {
-                        overflow = Some((index, mapped));
-                        break;
-                    }
-                    *edge = PackedStackEdge::pack(mapped);
-                }
-                if let Some((index, mapped)) = overflow {
-                    let packed = match std::mem::take(self) {
-                        Self::Packed(edges) => edges,
-                        Self::Plain(_) => unreachable!(),
-                    };
-                    let mut plain = packed
-                        .into_iter()
-                        .map(PackedStackEdge::unpack)
-                        .collect::<Vec<_>>();
-                    plain[index] = mapped;
-                    for edge in &mut plain[index + 1..] {
-                        *edge = map(*edge);
-                    }
-                    *self = Self::Plain(plain);
-                }
-            }
-        }
+    fn map_in_place(&mut self, map: impl FnMut(StackEdge) -> StackEdge) {
+        Self::map_in_place(self, map);
     }
 
     #[inline(always)]
     fn append(&mut self, other: &mut Self) {
-        let right = std::mem::take(other);
-        match (std::mem::take(self), right) {
-            (Self::Plain(mut left), Self::Plain(mut right)) => {
-                left.append(&mut right);
-                *self = Self::Plain(left);
-            }
-            (Self::Packed(mut left), Self::Packed(mut right)) => {
-                left.append(&mut right);
-                *self = Self::Packed(left);
-            }
-            (Self::Plain(mut left), Self::Packed(right)) => {
-                left.extend(right.into_iter().map(PackedStackEdge::unpack));
-                *self = Self::Plain(left);
-            }
-            (Self::Packed(left), Self::Plain(mut right)) => {
-                if right.iter().copied().all(PackedStackEdge::fits) {
-                    let mut packed = left;
-                    packed.extend(right.drain(..).map(PackedStackEdge::pack));
-                    *self = Self::Packed(packed);
-                } else {
-                    let mut plain = left
-                        .into_iter()
-                        .map(PackedStackEdge::unpack)
-                        .collect::<Vec<_>>();
-                    plain.append(&mut right);
-                    *self = Self::Plain(plain);
-                }
-            }
-        }
+        Self::append(self, other);
     }
 
     #[inline(always)]
     fn compact(&mut self) {
-        let should_pack = match self {
-            Self::Plain(edges) => {
-                edges.len() >= STACK_EDGE_PACK_MIN
-                    && edges.iter().copied().all(PackedStackEdge::fits)
-            }
-            Self::Packed(_) => false,
-        };
-        if should_pack {
-            let plain = self.take_plain();
-            *self = Self::Packed(plain.into_iter().map(PackedStackEdge::pack).collect());
-        }
+        Self::compact(self);
     }
 
     #[inline(always)]
-    fn for_each(&self, mut visit: impl FnMut(StackEdge)) {
-        match self {
-            Self::Plain(edges) => {
-                for &edge in edges {
-                    visit(edge);
-                }
-            }
-            Self::Packed(edges) => {
-                for &edge in edges {
-                    visit(edge.unpack());
-                }
-            }
-        }
+    fn for_each(&self, visit: impl FnMut(StackEdge)) {
+        Self::for_each(self, visit);
     }
 
     #[inline(always)]
-    fn for_each_indexed(&self, mut visit: impl FnMut(usize, StackEdge)) {
-        match self {
-            Self::Plain(edges) => {
-                for (index, &edge) in edges.iter().enumerate() {
-                    visit(index, edge);
-                }
-            }
-            Self::Packed(edges) => {
-                for (index, &edge) in edges.iter().enumerate() {
-                    visit(index, edge.unpack());
-                }
-            }
-        }
+    fn for_each_indexed(&self, visit: impl FnMut(usize, StackEdge)) {
+        Self::for_each_indexed(self, visit);
     }
 }
 
@@ -4011,7 +4057,11 @@ fn build_spqr_tree_filtered_view_impl<
                 Some((components, synthetic, consumed))
             }
         };
-        if let Some((split_multi_comps, synthetic, consumed)) = split {
+        if split.is_none() {
+            multi_comps = Vec::new();
+            relabel_edges = false;
+        } else {
+            let (split_multi_comps, synthetic, consumed) = split.unwrap();
             multi_comps = split_multi_comps;
             if let Some(t) = timings.as_mut() {
                 t.c_multi_components = multi_comps.len() as u64;
@@ -4048,9 +4098,6 @@ fn build_spqr_tree_filtered_view_impl<
                 add_timing!(t_work_graph_us, t_work_graph);
                 relabel_edges = true;
             }
-        } else {
-            multi_comps = Vec::new();
-            relabel_edges = false;
         }
     }
 
@@ -4439,7 +4486,6 @@ fn split_multi_edges_with_record_threads<R: ParallelPairEdge, CE: ComponentEdges
     self_loops: SelfLoopFlags<'_>,
     threads: usize,
 ) -> (Vec<SplitComponent<CE>>, Vec<(u64, u64, u64)>, Vec<bool>) {
-    #[allow(clippy::too_many_arguments)]
     fn emit_parallel_group<CE: ComponentEdges>(
         a: u64,
         b: u64,
@@ -4608,16 +4654,11 @@ fn split_multi_edges_with_record_threads<R: ParallelPairEdge, CE: ComponentEdges
     (p_comps, synthetic, consumed)
 }
 
-type MultiEdgeSplitData<CE> = (Vec<SplitComponent<CE>>, Vec<(u64, u64, u64)>, Vec<bool>);
-
-type BoundedSplitOutput<CE> = (Vec<SplitComponent<CE>>, Vec<(u64, u64, u64)>);
-
-#[allow(clippy::type_complexity)]
 fn split_multi_edges<CE: ComponentEdges>(
     graph: &Graph,
     next_virtual: &mut u64,
     self_loops: SelfLoopFlags<'_>,
-) -> MultiEdgeSplitData<CE> {
+) -> (Vec<SplitComponent<CE>>, Vec<(u64, u64, u64)>, Vec<bool>) {
     if graph.num_nodes() <= u32::MAX as usize {
         split_multi_edges_with_record::<CompactPairEdge, CE>(graph, next_virtual, self_loops)
     } else if graph.num_nodes() as u64 <= U40_MAX && graph.num_edges() as u64 <= U40_MAX {
@@ -4713,7 +4754,8 @@ fn split_multi_edges_bounded<CE: ComponentEdges>(
         .checked_add(group_total as u64)
         .expect("wide SPQR virtual edge id overflow");
 
-    let mut output: Vec<Option<BoundedSplitOutput<CE>>> = (0..workers).map(|_| None).collect();
+    let mut output: Vec<Option<(Vec<SplitComponent<CE>>, Vec<(u64, u64, u64)>)>> =
+        (0..workers).map(|_| None).collect();
     thread::scope(|scope| {
         for (worker, slot) in output.iter_mut().enumerate() {
             let mut virtual_id = first_virtual[worker];
@@ -4823,8 +4865,28 @@ impl VirtualValueColumn for Vec<u32> {
     }
 }
 
-impl<T: U64Column> VirtualValueColumn for T {
+impl VirtualValueColumn for Vec<u64> {
+    fn virtual_with_capacity(capacity: usize) -> Self {
+        Vec::with_capacity(capacity)
+    }
+
     #[inline(always)]
+    fn virtual_value(&self, index: usize) -> u64 {
+        self[index]
+    }
+
+    #[inline(always)]
+    fn push_virtual_value(&mut self, value: u64) {
+        self.push(value);
+    }
+
+    #[inline(always)]
+    fn set_virtual_value(&mut self, index: usize, value: u64) {
+        self[index] = value;
+    }
+}
+
+impl VirtualValueColumn for PackedU40Column {
     fn virtual_with_capacity(capacity: usize) -> Self {
         U64Column::with_capacity(capacity)
     }
@@ -6804,7 +6866,8 @@ fn assemble_spqr_payload_tree<CE: ComponentEdges>(
     if node_count < PACKED_LIMIT
         && edge_count < PACKED_LIMIT
         && components.len() < PACKED_LIMIT
-        && (PAYLOAD_SKELETON_PACK_MIN..PACKED_LIMIT).contains(&skeleton_edges)
+        && skeleton_edges < PACKED_LIMIT
+        && skeleton_edges >= PAYLOAD_SKELETON_PACK_MIN
         && compact_payload_saves_enough(edge_count, skeleton_edges, next_virtual)
         && next_virtual < U40_MAX
     {
@@ -8064,5 +8127,1314 @@ impl fmt::Display for SpqrTree {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+
+    fn assert_split_work_graph_is_simple(
+        graph: &Graph,
+        synthetic: &[(u64, u64, u64)],
+        consumed: &[bool],
+        self_loops: SelfLoopFlags<'_>,
+    ) {
+        let mut pairs = std::collections::BTreeSet::new();
+        for edge in 0..graph.num_edges() {
+            if consumed[edge] || self_loops.is_loop(edge) {
+                continue;
+            }
+            let edge = graph.edge(EdgeId(edge as u64));
+            assert_ne!(edge.src, edge.dst);
+            assert!(pairs.insert((edge.src.0.min(edge.dst.0), edge.src.0.max(edge.dst.0))));
+        }
+        for &(src, dst, _) in synthetic {
+            assert_ne!(src, dst);
+            assert!(pairs.insert((src.min(dst), src.max(dst))));
+        }
+    }
+
+    #[test]
+    fn packed_stack_values_round_trip() {
+        let mut values = StackValues::new(2, true);
+        values.ensure_slot(1);
+        values.set(0, -1);
+        values.set(1, STACK_PACKED_MAX as i64);
+        assert_eq!(values.get(0), -1);
+        assert_eq!(values.get(1), STACK_PACKED_MAX as i64);
+    }
+
+    #[test]
+    fn packed_next_column_round_trip() {
+        let mut values = NextColumn::Packed {
+            low: vec![u32::MAX; 33],
+            high: (0..2).map(|_| AtomicU64::new(u64::MAX)).collect(),
+        };
+        values.set(0, (1u64 << 32) + 7);
+        values.set(1, (3u64 << 32) + 9);
+        values.set(32, INVALID);
+        assert_eq!(values.get(0), (1u64 << 32) + 7);
+        assert_eq!(values.get(1), (3u64 << 32) + 9);
+        assert_eq!(values.get(32), INVALID);
+    }
+
+    #[test]
+    fn packed_u40_column_round_trip() {
+        let input = [0, u32::MAX as u64, (1u64 << 39) + 17, U40_MAX - 1, INVALID];
+        let mut values = PackedU40Column::with_capacity(input.len());
+        for value in input {
+            values.push_value(value);
+        }
+        for (index, expected) in input.into_iter().enumerate() {
+            assert_eq!(values.value(index), expected);
+        }
+        values.set_value(1, (1u64 << 38) + 9);
+        assert_eq!(values.value(1), (1u64 << 38) + 9);
+        assert_eq!(values.last_value(), Some(INVALID));
+        assert_eq!(values.pop_value(), Some(INVALID));
+        values.resize_values(8, INVALID);
+        assert_eq!(values.value(7), INVALID);
+    }
+
+    #[test]
+    fn work_graph_compaction_keeps_storage_and_edge_order() {
+        let sources = vec![0, 0, 2, 3, 4, 5, 1, 6];
+        let targets = vec![1, 1, 2, 4, 5, 3, 6, 0];
+        let mut interleaved = Vec::new();
+        for (&source, &target) in sources.iter().zip(&targets) {
+            interleaved.push(target);
+            interleaved.push(source);
+        }
+        let packed_low = interleaved.iter().map(|&node| node as u32).collect();
+        let packed_high = interleaved.iter().map(|&node| (node >> 32) as u8).collect();
+        let storages = vec![
+            NodeColumn::Compact(interleaved.iter().map(|&node| node as u32).collect()),
+            NodeColumn::Packed {
+                low: packed_low,
+                high: packed_high,
+            },
+            NodeColumn::SplitPacked {
+                source_low: sources.iter().map(|&node| node as u32).collect(),
+                source_high: sources.iter().map(|&node| (node >> 32) as u8).collect(),
+                target_low: targets.iter().map(|&node| node as u32).collect(),
+                target_high: targets.iter().map(|&node| (node >> 32) as u8).collect(),
+                target_ready: true,
+            },
+            NodeColumn::Wide(interleaved),
+        ];
+
+        let consumed = [true, true, false, false, false, false, false, false];
+        let loops = [false, false, true, false, false, false, false, false];
+        let synthetic = [(0, 1, 8)];
+        let expected = [(3, 4), (4, 5), (5, 3), (1, 6), (6, 0), (0, 1)];
+
+        for storage in storages {
+            let storage_kind = std::mem::discriminant(&storage);
+            let mut graph = Graph {
+                node_count: 7,
+                heads: HeadColumn::Plain(Vec::new()),
+                targets: storage,
+                next: NextColumn::Plain(Vec::new()),
+            };
+            assert!(graph.finalize_edge_storage());
+            let labels = graph.compact_work_graph::<Vec<u64>>(
+                &consumed,
+                SelfLoopFlags::from_slice(&loops),
+                &synthetic,
+            );
+
+            assert_eq!(labels, vec![3, 4, 5, 6, 7, 8]);
+            assert_eq!(std::mem::discriminant(&graph.targets), storage_kind);
+            assert_eq!(graph.num_edges(), expected.len());
+            for (edge_id, &(source, target)) in expected.iter().enumerate() {
+                let edge = graph.edge(EdgeId(edge_id as u64));
+                assert_eq!((edge.src.0, edge.dst.0), (source, target));
+                assert!(graph
+                    .neighbors(edge.src)
+                    .any(|(node, eid)| node == edge.dst && eid.0 == edge_id as u64));
+                assert!(graph
+                    .neighbors(edge.dst)
+                    .any(|(node, eid)| node == edge.src && eid.0 == edge_id as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_peeling_orients_only_trees() {
+        let first = vec![0, 1, 1, 3];
+        let second = vec![1, 2, 3, 4];
+        let mut parents = vec![TreeNodeId::INVALID; 5];
+        let (degree, leaves) =
+            peel_component_tree_with_min_nodes(5, 4, &first, &second, &mut parents, 1).unwrap();
+        assert_eq!(
+            parents,
+            vec![
+                TreeNodeId::INVALID,
+                TreeNodeId(0),
+                TreeNodeId(1),
+                TreeNodeId(1),
+                TreeNodeId(3),
+            ]
+        );
+        assert!((0..5).all(|node| degree.value(node) == 0));
+        assert!(leaves.is_empty());
+
+        let mut parents = vec![TreeNodeId::INVALID; 4];
+        assert!(peel_component_tree_with_min_nodes(
+            4,
+            3,
+            &vec![0, 1, 2],
+            &vec![1, 2, 0],
+            &mut parents,
+            1,
+        )
+        .is_none());
+        assert!(parents.iter().all(|parent| !parent.is_valid()));
+    }
+
+    #[test]
+    fn leaf_peeling_skips_unused_virtual_ids() {
+        let first = vec![INVALID, 0, INVALID, 1, 1, INVALID, 3];
+        let second = vec![INVALID, 1, INVALID, 2, 3, INVALID, 4];
+        let mut parents = vec![TreeNodeId::INVALID; 5];
+        let result = peel_component_tree_with_min_nodes(5, 4, &first, &second, &mut parents, 1);
+        assert!(result.is_some());
+        assert_eq!(
+            parents,
+            vec![
+                TreeNodeId::INVALID,
+                TreeNodeId(0),
+                TreeNodeId(1),
+                TreeNodeId(1),
+                TreeNodeId(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn packed_stack_edges_round_trip() {
+        assert_eq!(std::mem::size_of::<PackedStackEdge>(), 16);
+        let input = (0..STACK_EDGE_PACK_MIN.max(3))
+            .map(|i| StackEdge {
+                src: (1u64 << 39) + i as u64,
+                dst: (1u64 << 38) + i as u64,
+                eid: (1u64 << 37) + i as u64,
+            })
+            .collect::<Vec<_>>();
+        let mut edges = StackEdges::from(input.clone());
+        assert!(matches!(edges, StackEdges::Packed(_)));
+        let mut round_trip = Vec::new();
+        edges.for_each(|edge| round_trip.push(edge));
+        assert_eq!(round_trip, input);
+
+        edges.map_in_place(|mut edge| {
+            edge.eid += 1;
+            edge
+        });
+        assert_eq!(edges.get(0).eid, input[0].eid + 1);
+        assert_eq!(edges.swap_remove(1).eid, input[1].eid + 1);
+        edges.retain(|edge| edge.src & 1 == 0);
+        edges.for_each(|edge| assert!(PackedStackEdge::fits(edge)));
+
+        let fallback = StackEdges::from(vec![
+            StackEdge {
+                src: U40_MAX,
+                dst: 0,
+                eid: 0,
+            };
+            STACK_EDGE_PACK_MIN
+        ]);
+        assert!(matches!(fallback, StackEdges::Plain(_)));
+    }
+
+    #[test]
+    fn internal_parallel_split_keeps_pair_order() {
+        let edge = |src, dst, eid| StackEdge { src, dst, eid };
+        let input = vec![edge(2, 3, 0), edge(0, 1, 1), edge(3, 2, 2), edge(0, 1, 3)];
+        let mut next_virtual = 10;
+        let parts = split_internal_parallels(
+            SplitComponent::<Vec<StackEdge>>::new(input.clone(), 0, 3),
+            &mut next_virtual,
+        );
+        let combined_input = input.clone();
+        let mut packed_next_virtual = 10;
+        let packed_parts = split_internal_parallels(
+            SplitComponent::<StackEdges>::new(input, 0, 3),
+            &mut packed_next_virtual,
+        )
+        .into_iter()
+        .map(|part| SplitComponent {
+            edges: (0..part.edges.len())
+                .map(|index| part.edges.get(index))
+                .collect(),
+            pole_a: part.pole_a,
+            pole_b: part.pole_b,
+        })
+        .collect::<Vec<SplitComponent>>();
+
+        assert_eq!(next_virtual, 12);
+        assert_eq!(packed_next_virtual, next_virtual);
+        assert_eq!(packed_parts, parts);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].edges.get(0).eid, 1);
+        assert_eq!(parts[0].edges.get(1).eid, 3);
+        assert_eq!(parts[0].edges.get(2).eid, 10);
+        assert_eq!(parts[1].edges.get(0).eid, 0);
+        assert_eq!(parts[1].edges.get(1).eid, 2);
+        assert_eq!(parts[1].edges.get(2).eid, 11);
+        assert_eq!(parts[2].edges.get(0).eid, 10);
+        assert_eq!(parts[2].edges.get(1).eid, 11);
+
+        let mut combined_next_virtual = 10;
+        let combined = combine_one_component(
+            SplitComponent::<Vec<StackEdge>>::new(combined_input, 0, 3),
+            &mut combined_next_virtual,
+        );
+        let mut expected = parts;
+        expected.reverse();
+        assert_eq!(combined_next_virtual, 12);
+        assert_eq!(combined, expected);
+    }
+
+    #[test]
+    fn internal_parallel_split_handles_wide_endpoints() {
+        let base = U40_MAX + 1;
+        let edge = |src, dst, eid| StackEdge { src, dst, eid };
+        let input = vec![
+            edge(base + 2, base + 3, 0),
+            edge(base, base + 1, 1),
+            edge(base + 3, base + 2, 2),
+            edge(base, base + 1, 3),
+        ];
+        let mut next_virtual = 10;
+        let parts = split_internal_parallels(
+            SplitComponent::<StackEdges>::new(input, base, base + 3),
+            &mut next_virtual,
+        );
+        assert_eq!(next_virtual, 12);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].edges.get(0).eid, 1);
+        assert_eq!(parts[0].edges.get(1).eid, 3);
+        assert_eq!(parts[1].edges.get(0).eid, 0);
+        assert_eq!(parts[1].edges.get(1).eid, 2);
+        assert_eq!(parts[2].edges.get(0).eid, 10);
+        assert_eq!(parts[2].edges.get(1).eid, 11);
+    }
+
+    #[test]
+    fn internal_parallel_split_handles_large_component() {
+        let mut edges = Vec::with_capacity(65);
+        for node in 0..63 {
+            edges.push(StackEdge {
+                src: node,
+                dst: node + 1,
+                eid: node,
+            });
+        }
+        edges.push(StackEdge {
+            src: 0,
+            dst: 1,
+            eid: 63,
+        });
+        edges.push(StackEdge {
+            src: 1,
+            dst: 0,
+            eid: 64,
+        });
+
+        let mut next_virtual = 100;
+        let parts = split_internal_parallels(
+            SplitComponent::<Vec<StackEdge>>::new(edges, 0, 63),
+            &mut next_virtual,
+        );
+        assert_eq!(next_virtual, 101);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].edges.len(), 4);
+        assert_eq!(parts[0].edges.get(0).eid, 0);
+        assert_eq!(parts[0].edges.get(1).eid, 63);
+        assert_eq!(parts[0].edges.get(2).eid, 64);
+        assert_eq!(parts[0].edges.get(3).eid, 100);
+        assert_eq!(parts[1].edges.len(), 63);
+        assert_eq!(parts[1].edges.get(0).eid, 100);
+    }
+
+    #[test]
+    fn packed_skeleton_edges_keep_virtual_pairs() {
+        let virtual_id = U40_MAX - 2;
+        let real = SkeletonEdge {
+            src: NodeId(1),
+            dst: NodeId(2),
+            real_edge: EdgeId(U40_MAX - 1),
+            virtual_id: INVALID,
+            twin_tree_node: TreeNodeId::INVALID,
+            twin_edge_idx: INVALID,
+        };
+        let virtual_edge = |src, dst| SkeletonEdge {
+            src: NodeId(src),
+            dst: NodeId(dst),
+            real_edge: EdgeId::INVALID,
+            virtual_id,
+            twin_tree_node: TreeNodeId::INVALID,
+            twin_edge_idx: INVALID,
+        };
+        let mut edges = PackedSkeletonEdges::with_capacity(4);
+        edges.push(real);
+        edges.push(virtual_edge(3, 4));
+        edges.push(virtual_edge(5, 6));
+        edges.push(virtual_edge(7, 8));
+        edges.pair_virtual(1, 2, TreeNodeId(9), 10, TreeNodeId(11), 12);
+        edges.clear_virtual(3);
+        let pairs = PackedVirtualPairs {
+            first_virtual: virtual_id,
+            first_tree: PackedU40Column::filled(1, 9),
+            first_edge: PackedU40Column::filled(1, 10),
+            second_tree: PackedU40Column::filled(1, 11),
+            second_edge: PackedU40Column::filled(1, 12),
+        };
+        let edge_words = edges.edges.as_ptr().cast::<u64>();
+        let edges = PayloadSkeletonEdges::Packed { edges, pairs };
+        let columns = edges.packed_columns().unwrap();
+        assert_eq!(columns.edge_words, edge_words);
+        assert_eq!(columns.edge_count, 4);
+        assert_eq!(columns.first_virtual, virtual_id);
+        assert_eq!(columns.first_tree_low, &[9]);
+        assert_eq!(columns.second_edge_low, &[12]);
+        assert_eq!(edges.get(0), real);
+        assert_eq!(
+            edges.get(1),
+            SkeletonEdge {
+                twin_tree_node: TreeNodeId(11),
+                twin_edge_idx: 12,
+                ..virtual_edge(3, 4)
+            }
+        );
+        assert_eq!(
+            edges.get(2),
+            SkeletonEdge {
+                twin_tree_node: TreeNodeId(9),
+                twin_edge_idx: 10,
+                ..virtual_edge(5, 6)
+            }
+        );
+        let unmatched = edges.get(3);
+        assert_eq!(unmatched.src, NodeId(7));
+        assert_eq!(unmatched.dst, NodeId(8));
+        assert_eq!(unmatched.real_edge, EdgeId::INVALID);
+        assert_eq!(unmatched.virtual_id, INVALID);
+    }
+
+    #[test]
+    fn compact_payload_requires_a_real_memory_gain() {
+        assert!(!compact_payload_saves_enough(
+            1_000_000, 1_000_000, 1_000_000
+        ));
+        assert!(compact_payload_saves_enough(
+            10_000_000, 10_000_000, 10_000_000,
+        ));
+        assert!(!compact_payload_saves_enough(
+            1_000_000, 10_000_000, 11_000_000,
+        ));
+    }
+
+    #[test]
+    fn large_component_classification_keeps_p_and_s_exact() {
+        let parallel: Vec<StackEdge> = (0..100)
+            .map(|eid| StackEdge {
+                src: 0,
+                dst: 1,
+                eid,
+            })
+            .collect();
+        assert_eq!(
+            classify_component_info_bounded(
+                &SplitComponent::<Vec<StackEdge>>::new(parallel, 0, 1),
+                u64::MAX,
+                usize::MAX,
+            )
+            .0,
+            ComponentClass::Known(SpqrNodeType::P)
+        );
+
+        let cycle: Vec<StackEdge> = (0..100)
+            .map(|node| StackEdge {
+                src: node,
+                dst: (node + 1) % 100,
+                eid: node,
+            })
+            .collect();
+        assert_eq!(
+            classify_component_info_bounded(
+                &SplitComponent::<Vec<StackEdge>>::new(cycle, 0, 1),
+                u64::MAX,
+                usize::MAX,
+            )
+            .0,
+            ComponentClass::Known(SpqrNodeType::S)
+        );
+
+        let mut rigid: Vec<StackEdge> = Vec::with_capacity(100);
+        rigid.push(StackEdge {
+            src: 0,
+            dst: 1,
+            eid: 0,
+        });
+        rigid.push(StackEdge {
+            src: 0,
+            dst: 1,
+            eid: 1,
+        });
+        rigid.push(StackEdge {
+            src: 0,
+            dst: 2,
+            eid: 2,
+        });
+        for node in 3..100 {
+            rigid.push(StackEdge {
+                src: node - 1,
+                dst: node,
+                eid: node,
+            });
+        }
+        let rigid = SplitComponent::<Vec<StackEdge>>::new(rigid, 0, 1);
+        assert_eq!(
+            classify_component_info_bounded(&rigid, 50, usize::MAX),
+            (ComponentClass::Known(SpqrNodeType::R), Some(99))
+        );
+    }
+
+    #[test]
+    fn bounded_component_classification_matches_dense_fallback() {
+        fn classify<CE: ComponentEdges>(
+            comps: &[SplitComponent<CE>],
+            node_count: usize,
+            real_edge_count: u64,
+            hash_node_limit: usize,
+        ) -> (Vec<SpqrNodeType>, Option<u64>) {
+            let mut out = vec![SpqrNodeType::R; comps.len()];
+            let mut deferred = Vec::new();
+            let mut max_virtual = None;
+            for (index, comp) in comps.iter().enumerate() {
+                let (classification, component_max) =
+                    classify_component_info_bounded(comp, real_edge_count, hash_node_limit);
+                match classification {
+                    ComponentClass::Known(node_type) => out[index] = node_type,
+                    ComponentClass::NeedsDense => deferred.push(index),
+                }
+                if let Some(value) = component_max {
+                    max_virtual =
+                        Some(max_virtual.map_or(value, |current: u64| current.max(value)));
+                }
+            }
+            if !deferred.is_empty() {
+                classify_deferred_components(comps, node_count, &deferred, &mut out);
+            }
+            (out, max_virtual)
+        }
+
+        fn check<CE: ComponentEdges>() {
+            let parallel = (0..100)
+                .map(|eid| StackEdge {
+                    src: 0,
+                    dst: 1,
+                    eid,
+                })
+                .collect();
+            let cycle = (0..100)
+                .map(|node| StackEdge {
+                    src: node + 2,
+                    dst: (node + 1) % 100 + 2,
+                    eid: node + 100,
+                })
+                .collect();
+            let path = (0..100)
+                .map(|node| StackEdge {
+                    src: node + 102,
+                    dst: node + 103,
+                    eid: node + 200,
+                })
+                .collect();
+            let comps: Vec<SplitComponent<CE>> = vec![
+                SplitComponent::new(parallel, 0, 1),
+                SplitComponent::new(cycle, 2, 3),
+                SplitComponent::new(path, 102, 103),
+            ];
+            let expected = classify(&comps, 203, 10, usize::MAX);
+            assert_eq!(
+                expected,
+                (
+                    vec![SpqrNodeType::P, SpqrNodeType::S, SpqrNodeType::R],
+                    Some(299)
+                )
+            );
+            for limit in [1, 2, 4, 8] {
+                assert_eq!(classify(&comps, 203, 10, limit), expected);
+            }
+        }
+
+        check::<Vec<StackEdge>>();
+        check::<StackEdges>();
+    }
+
+    #[test]
+    fn dense_component_classification_reuses_marks_after_generation_wrap() {
+        let mut comps = Vec::new();
+        for component in 0..130u64 {
+            let first = component * 65;
+            let edges = (0..65)
+                .map(|node| StackEdge {
+                    src: first + node,
+                    dst: first + (node + 1) % 65,
+                    eid: first + node,
+                })
+                .collect();
+            comps.push(SplitComponent::<Vec<StackEdge>>::new(
+                edges,
+                first,
+                first + 1,
+            ));
+        }
+        let mut out = vec![SpqrNodeType::R; comps.len()];
+        let mut deferred = Vec::new();
+        for (index, comp) in comps.iter().enumerate() {
+            assert_eq!(
+                classify_component_info_bounded(comp, u64::MAX, 1).0,
+                ComponentClass::NeedsDense
+            );
+            deferred.push(index);
+        }
+        classify_deferred_components(&comps, 130 * 65, &deferred, &mut out);
+        assert!(out.iter().all(|&node_type| node_type == SpqrNodeType::S));
+    }
+
+    #[test]
+    fn bounded_parallel_edge_split_matches_general_split() {
+        let triangle = Graph::from_edge_arrays(3, &[0, 1, 2, 0], &[1, 2, 0, 0]);
+        let mut next_virtual = triangle.num_edges() as u64;
+        assert!(matches!(
+            split_multi_edges_bounded::<Vec<StackEdge>>(&triangle, &mut next_virtual),
+            Some(MultiEdgeSplit::Simple)
+        ));
+
+        let source = [2, 0, 1, 3, 1, 2, 4];
+        let target = [0, 2, 3, 1, 3, 4, 4];
+        let graph = Graph::from_edge_arrays(5, &source, &target);
+        let loops = [false, false, false, false, false, false, true];
+        let mut bounded_next = graph.num_edges() as u64;
+        let bounded =
+            split_multi_edges_bounded::<Vec<StackEdge>>(&graph, &mut bounded_next).unwrap();
+        let mut general_next = graph.num_edges() as u64;
+        let general = split_multi_edges::<Vec<StackEdge>>(
+            &graph,
+            &mut general_next,
+            SelfLoopFlags::from_slice(&loops),
+        );
+        match bounded {
+            MultiEdgeSplit::Simple => panic!("parallel edges were not found"),
+            MultiEdgeSplit::Split(components, synthetic, consumed) => {
+                assert_eq!(components, general.0);
+                assert_eq!(synthetic, general.1);
+                assert_eq!(consumed, general.2);
+                assert_split_work_graph_is_simple(
+                    &graph,
+                    &synthetic,
+                    &consumed,
+                    SelfLoopFlags::from_slice(&loops),
+                );
+            }
+        }
+        assert_eq!(bounded_next, general_next);
+
+        let mut source = Vec::new();
+        let mut target = Vec::new();
+        for node in 1..=BOUNDED_MULTI_EDGES_PER_NODE as u64 + 1 {
+            source.push(0);
+            target.push(node);
+        }
+        let graph = Graph::from_edge_arrays(BOUNDED_MULTI_EDGES_PER_NODE + 2, &source, &target);
+        let mut next_virtual = graph.num_edges() as u64;
+        assert!(split_multi_edges_bounded::<Vec<StackEdge>>(&graph, &mut next_virtual,).is_none());
+    }
+
+    #[test]
+    fn packed_relabel_columns_match_plain_tree() {
+        fn build<C: U64Column>(graph: &Graph) -> SpqrTree {
+            let mut view = GraphRef(graph);
+            build_spqr_tree_filtered_view_impl::<_, GeneralTreeAssembly, Vec<StackEdge>, C>(
+                &mut view,
+                SelfLoopFlags::none(),
+                None,
+                MultiEdgeMode::General,
+                true,
+            )
+        }
+
+        let graph =
+            Graph::from_edge_arrays(4, &[0, 0, 0, 1, 2, 3, 0, 1], &[1, 1, 2, 2, 3, 0, 3, 3]);
+        assert!(build::<PackedU40Column>(&graph) == build::<Vec<u64>>(&graph));
+    }
+
+    #[test]
+    fn parallel_pair_runs_match_serial_split() {
+        fn check<CE: ComponentEdges>(graph: &Graph) {
+            let mut serial_next = graph.num_edges() as u64;
+            let serial = split_multi_edges_with_record_threads::<PackedU40PairEdge, CE>(
+                graph,
+                &mut serial_next,
+                SelfLoopFlags::none(),
+                1,
+            );
+            let mut parallel_next = graph.num_edges() as u64;
+            let parallel = split_multi_edges_with_record_threads::<PackedU40PairEdge, CE>(
+                graph,
+                &mut parallel_next,
+                SelfLoopFlags::none(),
+                3,
+            );
+            assert_eq!(parallel, serial);
+            assert_eq!(parallel_next, serial_next);
+            assert_split_work_graph_is_simple(
+                graph,
+                &parallel.1,
+                &parallel.2,
+                SelfLoopFlags::none(),
+            );
+        }
+
+        const EDGE_COUNT: usize = 1_000_032;
+        let pairs = [(0, 1), (2, 0), (1, 3), (4, 2), (3, 5)];
+        let mut source = Vec::with_capacity(EDGE_COUNT);
+        let mut target = Vec::with_capacity(EDGE_COUNT);
+        for edge in 0..EDGE_COUNT {
+            let (a, b) = pairs[edge % pairs.len()];
+            if edge & 1 == 0 {
+                source.push(a);
+                target.push(b);
+            } else {
+                source.push(b);
+                target.push(a);
+            }
+        }
+        let graph = Graph::from_edge_arrays(6, &source, &target);
+        check::<Vec<StackEdge>>(&graph);
+        check::<StackEdges>(&graph);
+    }
+
+    #[test]
+    fn compact_counts_keep_overflow_updates_exact() {
+        let mut counts = CountColumn::zeros(3);
+        counts.set_value(0, 254);
+        counts.add_value(0, 1);
+        counts.set_value(1, 500);
+        counts.add_value(1, -200);
+        assert_eq!(counts.value(0), 255);
+        assert_eq!(counts.value(1), 300);
+        assert_eq!(counts.overflow.len(), 2);
+
+        counts.add_value(0, -1);
+        counts.add_value(1, -46);
+        assert_eq!(counts.value(0), 254);
+        assert_eq!(counts.value(1), 254);
+        assert!(counts.overflow.is_empty());
+
+        let mut pushed = CountColumn::with_capacity(2);
+        pushed.push_value(7);
+        pushed.push_value(255);
+        assert_eq!(pushed.value(0), 7);
+        assert_eq!(pushed.value(1), 255);
+    }
+
+    #[test]
+    #[should_panic(expected = "negative count")]
+    fn compact_counts_reject_underflow() {
+        let mut counts = CountColumn::zeros(1);
+        counts.add_value(0, -1);
+    }
+
+    #[test]
+    fn packed_parallel_pairs_keep_tuple_order() {
+        let input = [
+            ((1u64 << 32) + 9, 7, 5),
+            (U40_MAX - 2, (1u64 << 39) + 3, U40_MAX - 4),
+            (17, 3, 8),
+            (3, 17, 2),
+            ((1u64 << 39) + 1, (1u64 << 39) + 2, 0),
+        ];
+        let mut expected = input
+            .into_iter()
+            .map(|(a, b, eid)| (a.min(b), a.max(b), eid))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+
+        let mut packed = input
+            .into_iter()
+            .map(|(a, b, eid)| PackedU40PairEdge::from_edge(a, b, eid))
+            .collect::<Vec<_>>();
+        packed.sort_unstable();
+        let decoded = packed
+            .into_iter()
+            .map(|edge| {
+                let (a, b) = edge.endpoints();
+                (a, b, edge.eid())
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(decoded, expected);
+        assert_eq!(std::mem::size_of::<CompactPairEdge>(), 16);
+        assert_eq!(std::mem::size_of::<PackedU40PairEdge>(), 16);
+        assert_eq!(std::mem::size_of::<FullPairEdge>(), 24);
+    }
+
+    #[test]
+    fn packed_i40_column_round_trip() {
+        let input = [-(1i64 << 39), -9, -1, 0, 1, (1i64 << 39) - 1];
+        let mut values = PackedI40Column::with_capacity(input.len());
+        for value in input {
+            values.push_value(value);
+        }
+        for (index, expected) in input.into_iter().enumerate() {
+            assert_eq!(values.value(index), expected);
+        }
+        values.add_value(3, -7);
+        assert_eq!(values.value(3), -7);
+    }
+
+    #[test]
+    fn packed_radix_pairs_match_plain_pairs() {
+        let keys = vec![(1u64 << 39) + 5, 7, (1u64 << 32) + 1, 7, U40_MAX - 2, 0];
+        let values = vec![3, 4, (1u64 << 33) + 8, 2, 1, 9];
+        let mut plain_keys = keys.clone();
+        let mut plain_values = values.clone();
+        let mut plain_tmp_keys = vec![0; keys.len()];
+        let mut plain_tmp_values = vec![0; keys.len()];
+        radix_sort_u64_pairs(
+            &mut plain_keys,
+            &mut plain_values,
+            &mut plain_tmp_keys,
+            &mut plain_tmp_values,
+        );
+
+        let mut packed_keys = PackedU40Column::with_capacity(keys.len());
+        let mut packed_values = PackedU40Column::with_capacity(keys.len());
+        for &value in &keys {
+            packed_keys.push_value(value);
+        }
+        for &value in &values {
+            packed_values.push_value(value);
+        }
+        let mut packed_tmp_keys = PackedU40Column::filled(packed_keys.len(), 0);
+        let mut packed_tmp_values = PackedU40Column::filled(packed_values.len(), 0);
+        radix_sort_u64_pairs(
+            &mut packed_keys,
+            &mut packed_values,
+            &mut packed_tmp_keys,
+            &mut packed_tmp_values,
+        );
+
+        for index in 0..plain_keys.len() {
+            assert_eq!(packed_keys.value(index), plain_keys[index]);
+            assert_eq!(packed_values.value(index), plain_values[index]);
+        }
+    }
+
+    fn triconn_with_columns<C: U64Column, S: I64Column, V: VirtualValueColumn>(
+        graph: &Graph,
+    ) -> (Vec<SplitComponent>, u64) {
+        let mut graph = graph.clone();
+        let mut next_virtual = graph.num_edges() as u64;
+        let reference = EdgeId(0);
+        let mut view = GraphMut(&mut graph);
+        let components = triconn_decompose_impl::<C, S, V, Vec<StackEdge>, _>(
+            &mut view,
+            reference,
+            &mut next_virtual,
+            &[],
+        );
+        (components, next_virtual)
+    }
+
+    #[test]
+    fn packed_triconn_columns_match_plain_columns() {
+        let check = |graph: &Graph| {
+            let plain = triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(graph);
+            let packed =
+                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph);
+            assert_eq!(packed, plain);
+            let packed_u32 =
+                triconn_with_columns::<PackedU40Column, PackedI40Column, Vec<u32>>(graph);
+            assert_eq!(packed_u32, plain);
+            let component_types =
+                classify_components_parallel(&plain.0, graph.num_nodes(), graph.num_edges()).0;
+
+            let plain_tree = assemble_spqr_tree_impl::<
+                Vec<u64>,
+                Vec<SkeletonEdge>,
+                Vec<NodeId>,
+                true,
+                Vec<StackEdge>,
+            >(
+                graph.num_nodes(),
+                graph.num_edges(),
+                plain.0.clone(),
+                component_types.clone(),
+                plain.1,
+            )
+            .into_tree();
+            let packed_tree = assemble_spqr_tree_impl::<
+                PackedU40Column,
+                Vec<SkeletonEdge>,
+                Vec<NodeId>,
+                true,
+                Vec<StackEdge>,
+            >(
+                graph.num_nodes(),
+                graph.num_edges(),
+                plain.0.clone(),
+                component_types.clone(),
+                plain.1,
+            )
+            .into_tree();
+            assert!(packed_tree == plain_tree);
+
+            let payload_plain = assemble_spqr_tree_impl::<
+                PackedU40Column,
+                Vec<SkeletonEdge>,
+                Vec<NodeId>,
+                false,
+                Vec<StackEdge>,
+            >(
+                graph.num_nodes(),
+                graph.num_edges(),
+                plain.0.clone(),
+                component_types.clone(),
+                plain.1,
+            )
+            .into_payload_tree()
+            .into_tree();
+            let payload_packed = assemble_spqr_tree_impl::<
+                PackedU40Column,
+                PackedSkeletonEdges,
+                PackedU40Column,
+                false,
+                Vec<StackEdge>,
+            >(
+                graph.num_nodes(),
+                graph.num_edges(),
+                plain.0.clone(),
+                component_types.clone(),
+                plain.1,
+            )
+            .into_payload_tree();
+            assert!(payload_packed.plain_node_mapping().is_null());
+            let payload_packed = payload_packed.into_tree();
+            assert!(payload_packed == payload_plain);
+        };
+
+        for nodes in 3usize..16 {
+            let mut src = Vec::new();
+            let mut dst = Vec::new();
+            for node in 0..nodes {
+                src.push(node as u64);
+                dst.push(((node + 1) % nodes) as u64);
+            }
+            for left in 0..nodes {
+                for right in left + 2..nodes {
+                    if left == 0 && right + 1 == nodes {
+                        continue;
+                    }
+                    if (left * 17 + right * 31 + nodes) % 5 == 0 {
+                        src.push(left as u64);
+                        dst.push(right as u64);
+                    }
+                }
+            }
+            let graph = Graph::from_edge_arrays(nodes, &src, &dst);
+            check(&graph);
+        }
+
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for _ in 0..512 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let nodes = 3 + (state as usize % 18);
+            let mut src = Vec::new();
+            let mut dst = Vec::new();
+            for node in 0..nodes {
+                src.push(node as u64);
+                dst.push(((node + 1) % nodes) as u64);
+            }
+            for left in 0..nodes {
+                for right in left + 2..nodes {
+                    if left == 0 && right + 1 == nodes {
+                        continue;
+                    }
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    if state & 3 == 0 {
+                        src.push(left as u64);
+                        dst.push(right as u64);
+                    }
+                }
+            }
+            check(&Graph::from_edge_arrays(nodes, &src, &dst));
+        }
+    }
+
+    #[test]
+    fn packed_remainder_matches_plain_triconn() {
+        let check = |graph: &Graph| {
+            let plain =
+                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph);
+
+            let mut graph = graph.clone();
+            let mut next_virtual = graph.num_edges() as u64;
+            let mut view = GraphMut(&mut graph);
+            let packed = triconn_decompose_impl::<
+                PackedU40Column,
+                PackedI40Column,
+                PackedU40Column,
+                StackEdges,
+                _,
+            >(&mut view, EdgeId(0), &mut next_virtual, &[]);
+            let unpacked = packed
+                .into_iter()
+                .map(|component| SplitComponent {
+                    edges: (0..component.edges.len())
+                        .map(|index| component.edges.get(index))
+                        .collect(),
+                    pole_a: component.pole_a,
+                    pole_b: component.pole_b,
+                })
+                .collect::<Vec<SplitComponent>>();
+
+            assert_eq!(unpacked, plain.0);
+            assert_eq!(next_virtual, plain.1);
+        };
+
+        let graphs = [
+            Graph::from_edge_arrays(4, &[0, 1, 2, 3, 0, 1], &[1, 2, 3, 0, 2, 3]),
+            Graph::from_edge_arrays(
+                6,
+                &[0, 1, 2, 3, 4, 5, 0, 1, 2, 3],
+                &[1, 2, 3, 4, 5, 0, 3, 4, 5, 0],
+            ),
+        ];
+        for graph in &graphs {
+            check(graph);
+        }
+    }
+
+    #[test]
+    fn packed_component_merge_matches_plain_merge() {
+        let edge = |src, dst, eid| StackEdge { src, dst, eid };
+        let input = vec![
+            SplitComponent::new(vec![edge(0, 1, 0), edge(0, 1, 1), edge(0, 1, 10)], 0, 1),
+            SplitComponent::new(vec![edge(0, 1, 2), edge(0, 1, 3), edge(0, 1, 10)], 0, 1),
+            SplitComponent::new(vec![edge(1, 2, 4), edge(2, 3, 5), edge(3, 1, 6)], 1, 2),
+        ];
+        let types = classify_components_parallel(&input, 4, 10).0;
+        let mut plain = input.clone();
+        let mut packed = input;
+        let plain_types = merge_same_type_components_impl::<Vec<u64>, Vec<StackEdge>>(
+            &mut plain,
+            10,
+            types.clone(),
+            1,
+        );
+        let packed_types = merge_same_type_components_impl::<PackedU40Column, Vec<StackEdge>>(
+            &mut packed,
+            10,
+            types,
+            1,
+        );
+        assert_eq!(packed, plain);
+        assert_eq!(packed_types, plain_types);
+    }
+
+    #[test]
+    fn payload_tree_canonicalizes_to_the_same_tree() {
+        let mut state = 0x6a09e667f3bcc909u64;
+        for _ in 0..512 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let nodes = 4 + state as usize % 17;
+            let mut sources = Vec::new();
+            let mut targets = Vec::new();
+            for node in 0..nodes {
+                sources.push(node as u64);
+                targets.push(((node + 1) % nodes) as u64);
+            }
+            for left in 0..nodes {
+                for right in left + 2..nodes {
+                    if left == 0 && right + 1 == nodes {
+                        continue;
+                    }
+                    state = state
+                        .wrapping_mul(2862933555777941757)
+                        .wrapping_add(3037000493);
+                    if state % 4 == 0 {
+                        sources.push(left as u64);
+                        targets.push(right as u64);
+                    }
+                }
+            }
+
+            let graph = Graph::from_edge_arrays(nodes, &sources, &targets);
+            let normal = build_spqr(&graph).tree;
+            let mut releasing_graph = graph.clone();
+            let mut payload = build_spqr_payload_releasing(&mut releasing_graph)
+                .tree
+                .into_tree();
+            assert!(payload.edge_to_tree_node.is_empty());
+            assert!(payload.min_real_per_node.is_empty());
+
+            payload.recompute_min_real_per_node();
+            payload.canonicalize_root();
+            payload.canonicalize_skeleton_node_order();
+            payload.canonicalize_skeleton_edge_orientation();
+            payload.move_root_to_zero();
+            payload.edge_to_tree_node = normal.edge_to_tree_node.clone();
+            payload.min_real_per_node = normal.min_real_per_node.clone();
+            assert!(payload == normal);
+        }
+    }
+
+    #[test]
+    fn releasing_work_graph_matches_the_copying_path() {
+        let graph = Graph::from_edge_arrays(
+            6,
+            &[0, 0, 1, 2, 3, 4, 5, 0, 1, 3, 4],
+            &[1, 1, 2, 3, 4, 5, 0, 3, 4, 3, 1],
+        );
+        let expected = build_spqr(&graph);
+        let mut releasing_graph = graph.clone();
+        let actual = build_spqr_releasing(&mut releasing_graph);
+        assert!(actual.tree == expected.tree);
+        assert_eq!(actual.self_loops, expected.self_loops);
+    }
+
+    #[test]
+    fn releasing_payload_work_graph_matches_the_copying_path() {
+        let graph = Graph::from_edge_arrays(
+            6,
+            &[0, 0, 1, 2, 3, 4, 5, 0, 1, 3, 4],
+            &[1, 1, 2, 3, 4, 5, 0, 3, 4, 3, 1],
+        );
+        let self_loops = (0..graph.num_edges())
+            .map(|edge| {
+                let edge = graph.edge(EdgeId(edge as u64));
+                edge.src == edge.dst
+            })
+            .collect::<Vec<_>>();
+        let mut view = GraphRef(&graph);
+        let expected =
+            build_spqr_tree_filtered_view_impl::<_, PayloadTreeAssembly, Vec<StackEdge>, Vec<u64>>(
+                &mut view,
+                SelfLoopFlags::from_slice(&self_loops),
+                None,
+                MultiEdgeMode::General,
+                false,
+            );
+        let mut releasing_graph = graph.clone();
+        let actual = build_spqr_payload_releasing(&mut releasing_graph).tree;
+        assert!(actual.into_tree() == expected.into_tree());
+    }
+
+    #[test]
+    fn payload_tree_keeps_small_skeleton_edges_plain() {
+        let sources = [0, 0, 0, 1, 1, 2];
+        let targets = [1, 2, 3, 2, 3, 3];
+        let mut graph = Graph::from_edge_arrays(4, &sources, &targets);
+        let payload = build_spqr_payload_releasing(&mut graph).tree;
+        assert!(matches!(
+            payload.skeleton_edges,
+            PayloadSkeletonEdges::Plain(_)
+        ));
+    }
+
+    #[test]
+    fn payload_fast_paths_release_the_input_graph() {
+        let mut graphs = [
+            Graph::from_edge_arrays(0, &[], &[]),
+            Graph::from_edge_arrays(2, &[0], &[1]),
+            Graph::from_edge_arrays(2, &[0, 0, 0], &[1, 1, 1]),
+            Graph::from_edge_arrays(4, &[0, 1, 2, 3], &[1, 2, 3, 0]),
+        ];
+        for graph in &mut graphs {
+            let _ = build_spqr_payload_releasing(graph);
+            assert_eq!(graph.num_edges(), 0);
+        }
+    }
+
+    #[test]
+    fn in_place_reroot_matches_bfs() {
+        let make_tree = |parents: Vec<TreeNodeId>| {
+            let n = parents.len();
+            let mut offsets = vec![0u64; n + 1];
+            for parent in &parents {
+                if parent.is_valid() {
+                    offsets[parent.idx() + 1] += 1;
+                }
+            }
+            for i in 0..n {
+                offsets[i + 1] += offsets[i];
+            }
+            let mut children = vec![TreeNodeId::INVALID; offsets[n] as usize];
+            let mut write = offsets[..n].to_vec();
+            for node in 0..n {
+                let parent = parents[node];
+                if parent.is_valid() {
+                    children[write[parent.idx()] as usize] = TreeNodeId(node as u64);
+                    write[parent.idx()] += 1;
+                }
+            }
+            SpqrTree {
+                root: TreeNodeId(0),
+                node_types: vec![SpqrNodeType::R; n],
+                node_parents: parents,
+                children_offsets: offsets,
+                children,
+                skeleton_offsets: vec![0; n + 1],
+                skeleton_edges: Vec::new(),
+                node_mapping_offsets: vec![0; n + 1],
+                node_mapping: Vec::new(),
+                skeleton_num_nodes: vec![0; n],
+                edge_to_tree_node: Vec::new(),
+                min_real_per_node: vec![u64::MAX; n],
+            }
+        };
+
+        let mut state = 0xbb67ae8584caa73bu64;
+        for n in 2usize..128 {
+            for _ in 0..32 {
+                let mut parents = vec![TreeNodeId::INVALID; n];
+                for node in 1..n {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    parents[node] = TreeNodeId((state as usize % node) as u64);
+                }
+                let mut tree = make_tree(parents.clone());
+                state = state
+                    .wrapping_mul(2862933555777941757)
+                    .wrapping_add(3037000493);
+                let root = state as usize % n;
+
+                let mut adjacency = vec![Vec::new(); n];
+                for node in 1..n {
+                    let parent = parents[node].idx();
+                    adjacency[node].push(parent);
+                    adjacency[parent].push(node);
+                }
+                let mut expected = vec![TreeNodeId::INVALID; n];
+                let mut stack = vec![root];
+                while let Some(node) = stack.pop() {
+                    for &next in &adjacency[node] {
+                        if next != root && !expected[next].is_valid() {
+                            expected[next] = TreeNodeId(node as u64);
+                            stack.push(next);
+                        }
+                    }
+                }
+
+                tree.reroot(TreeNodeId(root as u64));
+                assert_eq!(tree.node_parents, expected);
+                let expected_tree = make_tree(expected);
+                assert_eq!(tree.children_offsets, expected_tree.children_offsets);
+                assert_eq!(tree.children, expected_tree.children);
+            }
+        }
+    }
+
+    #[test]
+    fn c888_triconn_columns_fit_u40() {
+        assert!(triconn_u40_fits(
+            4_589_000_000,
+            7_105_000_000,
+            7_105_000_000,
+        ));
+        assert!(!triconn_u40_fits(
+            (1usize << 39) / 3,
+            7_105_000_000,
+            7_105_000_000,
+        ));
+    }
+
+    #[test]
+    fn packed_triconn_columns_need_a_large_saving() {
+        assert!(!triconn_packed_columns_save_enough(
+            100_000_000,
+            100_000_000,
+            100_000_000,
+        ));
+        assert!(triconn_packed_columns_save_enough(
+            955_000_000,
+            1_107_000_000,
+            1_107_000_000,
+        ));
+    }
+
+    #[test]
+    fn packed_edge_storage_builds_the_same_graph() {
+        let mut graph = Graph::with_packed_edge_storage(3, 3).unwrap();
+        {
+            let low = graph.packed_edge_storage_low_mut().unwrap();
+            for (edge, (&src, &dst)) in [0u32, 1, 2].iter().zip([1u32, 2, 0].iter()).enumerate() {
+                low[edge * 2] = dst;
+                low[edge * 2 + 1] = src;
+            }
+        }
+        graph.packed_edge_storage_high_mut().unwrap().fill(0);
+        assert!(graph.finalize_edge_storage());
+        assert_eq!(graph.num_edges(), 3);
+        assert_eq!(graph.edge(EdgeId(0)).src.0, 0);
+        assert_eq!(graph.edge(EdgeId(0)).dst.0, 1);
+        assert_eq!(graph.edge(EdgeId(2)).src.0, 2);
+        assert_eq!(graph.edge(EdgeId(2)).dst.0, 0);
+    }
+
+    #[test]
+    fn split_packed_edge_storage_keeps_u40_values() {
+        let mut targets = NodeColumn::split_packed_with_source_len(2);
+        let sources = [(1u64 << 32) + 5, (17u64 << 32) + 7];
+        let destinations = [(3u64 << 32) + 9, (29u64 << 32) + 11];
+        {
+            let low = targets.split_packed_source_low_mut().unwrap();
+            for (index, value) in sources.iter().enumerate() {
+                low[index] = *value as u32;
+            }
+        }
+        {
+            let high = targets.split_packed_source_high_mut().unwrap();
+            for (index, value) in sources.iter().enumerate() {
+                high[index] = (value >> 32) as u8;
+            }
+        }
+        assert!(targets.allocate_split_packed_target());
+        {
+            let low = targets.split_packed_target_low_mut().unwrap();
+            for (index, value) in destinations.iter().enumerate() {
+                low[index] = *value as u32;
+            }
+        }
+        {
+            let high = targets.split_packed_target_high_mut().unwrap();
+            for (index, value) in destinations.iter().enumerate() {
+                high[index] = (value >> 32) as u8;
+            }
+        }
+        let (source_low, source_high, target_low, target_high) =
+            targets.split_packed_parts().unwrap();
+        assert_eq!(source_low.len(), sources.len());
+        assert_eq!(source_high.len(), sources.len());
+        assert_eq!(target_low.len(), destinations.len());
+        assert_eq!(target_high.len(), destinations.len());
+        for edge in 0..sources.len() {
+            assert_eq!(targets.get(edge * 2), NodeId(destinations[edge]));
+            assert_eq!(targets.get(edge * 2 + 1), NodeId(sources[edge]));
+        }
     }
 }

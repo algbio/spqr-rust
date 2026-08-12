@@ -19,7 +19,7 @@ struct node {
     
     constexpr node() : idx(UINT32_MAX) {}
     constexpr node(uint32_t i) : idx(i) {}
-    constexpr node(std::nullptr_t) : idx(UINT32_MAX) {}  
+    constexpr node(std::nullptr_t) : idx(UINT32_MAX) {}
     
     constexpr operator uint32_t() const { return idx; }
     constexpr uint32_t index() const { return idx; }
@@ -225,10 +225,10 @@ class Graph {
 public:
     struct NodesRange {
         const Graph* g;
-        struct It { 
-            uint32_t i; 
-            constexpr node operator*() const { return node{i}; } 
-            constexpr It& operator++() { ++i; return *this; } 
+        struct It {
+            uint32_t i;
+            constexpr node operator*() const { return node{i}; }
+            constexpr It& operator++() { ++i; return *this; }
             constexpr It operator++(int) { It tmp = *this; ++i; return tmp; }
             constexpr bool operator!=(It o) const { return i != o.i; }
             constexpr bool operator==(It o) const { return i == o.i; }
@@ -383,17 +383,17 @@ public:
     
     struct BCTreeGraph {
         uint32_t n_;
-        struct NodesRange { 
-            uint32_t n; 
-            struct It { 
-                uint32_t i; 
-                node operator*() const { return node{i}; } 
+        struct NodesRange {
+            uint32_t n;
+            struct It {
+                uint32_t i;
+                node operator*() const { return node{i}; }
                 It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
                 bool operator!=(It o) const { return i != o.i; }
                 bool operator==(It o) const { return i == o.i; }
-            }; 
-            It begin() const { return {0}; } 
+            };
+            It begin() const { return {0}; }
             It end() const { return {n}; }
             uint32_t size() const { return n; }
         };
@@ -408,152 +408,72 @@ public:
 
 using tree_node = node;
 
-class CompactTreeCore {
+class TreeGraph {
     uint32_t n_ = 0;
     std::vector<uint32_t> parents_, src_, tgt_;
-
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> adj_;  // adj_[v] = [(neighbor, edge_idx), ...]
 public:
-    void build(uint32_t n, const uint32_t* parents) {
-        n_ = n;
-        parents_.clear();
-        if (n != 0) parents_.assign(parents, parents + n);
+    void build(uint32_t n, const std::vector<uint32_t>& parents) {
+        n_ = n; parents_ = parents;
         src_.clear(); tgt_.clear();
+        adj_.assign(n, {});
         for (uint32_t i = 0; i < n; ++i) {
-            if (parents_[i] != UINT32_MAX && parents_[i] != i) {
-                src_.push_back(parents_[i]);
+            if (parents[i] != UINT32_MAX && parents[i] != i) {
+                uint32_t eIdx = src_.size();
+                src_.push_back(parents[i]);
                 tgt_.push_back(i);
+                adj_[parents[i]].push_back({i, eIdx});
+                adj_[i].push_back({parents[i], eIdx});
             }
         }
     }
-
     uint32_t numberOfNodes() const { return n_; }
     uint32_t numberOfEdges() const { return src_.size(); }
     node source(edge e) const { return node{src_[e.idx]}; }
     node target(edge e) const { return node{tgt_[e.idx]}; }
-    uint32_t parentIndex(node v) const { return parents_[v.idx]; }
-
-    // The core is built by scanning child IDs and skipping the unique root.
-    // Therefore the edge owned by child c is c before the root and c - 1 after.
-    edge edgeForChild(uint32_t child, uint32_t root) const {
-        return edge{child - static_cast<uint32_t>(child > root)};
-    }
-};
-
-// Zero-copy view over the parent/children columns already owned by the Rust
-// result or FlatData. Children are in ascending tree-node ID order. Merging the
-// parent event at child ID v reproduces the old adjacency insertion order.
-class AdjacencyView {
-    enum class State : uint8_t { Disabled, Pending, Active };
-
-    const uint32_t* childrenOffsets_ = nullptr;
-    const uint32_t* children_ = nullptr;
-    uint32_t root_ = UINT32_MAX;
-    mutable State state_ = State::Disabled;
-
-public:
-    void bind(const uint32_t* childrenOffsets, const uint32_t* children,
-              uint32_t root, bool enabled) {
-        childrenOffsets_ = childrenOffsets;
-        children_ = children;
-        root_ = root;
-        state_ = enabled ? State::Pending : State::Disabled;
-    }
-
-    template<typename F>
-    void forEachAdj(const CompactTreeCore& core, node v, F&& f) const {
-        if (state_ == State::Disabled)
-            throw std::logic_error("TreeGraph adjacency was not materialized for this writer-only view");
-        if (state_ == State::Pending) state_ = State::Active;
-
-        uint32_t position = childrenOffsets_[v.idx];
-        const uint32_t end = childrenOffsets_[v.idx + 1];
-        while (position < end && children_[position] < v.idx) {
-            const uint32_t child = children_[position++];
-            f(node{child}, core.edgeForChild(child, root_));
-        }
-
-        const uint32_t parent = core.parentIndex(v);
-        if (parent != UINT32_MAX && parent != v.idx) {
-            f(node{parent}, core.edgeForChild(v.idx, root_));
-        }
-
-        while (position < end) {
-            const uint32_t child = children_[position++];
-            f(node{child}, core.edgeForChild(child, root_));
-        }
-    }
-
-    bool materialized() const { return state_ == State::Active; }
-    bool enabled() const { return state_ != State::Disabled; }
-};
-
-class TreeGraph {
-public:
-    enum class BuildMode { FullAdjacency, EdgeOnly };
-
-private:
-    CompactTreeCore core_;
-    AdjacencyView adjacency_;
-
-public:
-    void build(uint32_t n, const uint32_t* parents,
-               const uint32_t* childrenOffsets, const uint32_t* children,
-               uint32_t root,
-               BuildMode mode = BuildMode::FullAdjacency) {
-        core_.build(n, parents);
-        adjacency_.bind(childrenOffsets, children, root,
-                        mode == BuildMode::FullAdjacency);
-    }
-
-    uint32_t numberOfNodes() const { return core_.numberOfNodes(); }
-    uint32_t numberOfEdges() const { return core_.numberOfEdges(); }
-    node source(edge e) const { return core_.source(e); }
-    node target(edge e) const { return core_.target(e); }
-
+    
     template<typename F>
     void forEachAdj(node v, F&& f) const {
-        adjacency_.forEachAdj(core_, v, std::forward<F>(f));
+        for (auto& [neighbor, eIdx] : adj_[v.idx]) {
+            f(node{neighbor}, edge{eIdx});
+        }
     }
-
-    bool adjacencyMaterialized() const { return adjacency_.materialized(); }
-    bool adjacencyEnabled() const { return adjacency_.enabled(); }
-    std::size_t adjacencyOuterCapacity() const { return 0u; }
     
     // Zero-overhead ranges - size computed on access
     struct NodesRange {
         const TreeGraph* g;
-        struct It { 
-            uint32_t i; 
-            node operator*() const { return node{i}; } 
-            It& operator++() { ++i; return *this; } 
-            It operator++(int) { It tmp = *this; ++i; return tmp; }
-            bool operator!=(It o) const { return i != o.i; }
-            bool operator==(It o) const { return i == o.i; }
-        };
-        It begin() const { return {0}; }
-        It end() const { return {g->numberOfNodes()}; }
-        uint32_t size() const { return g->numberOfNodes(); }
-    };
-    struct EdgesRange {
-        const TreeGraph* g;
-        struct It { 
-            uint32_t i; 
-            edge operator*() const { return edge{i}; } 
+        struct It {
+            uint32_t i;
+            node operator*() const { return node{i}; }
             It& operator++() { ++i; return *this; }
             It operator++(int) { It tmp = *this; ++i; return tmp; }
             bool operator!=(It o) const { return i != o.i; }
             bool operator==(It o) const { return i == o.i; }
         };
         It begin() const { return {0}; }
-        It end() const { return {g->numberOfEdges()}; }
-        uint32_t size() const { return g->numberOfEdges(); }
+        It end() const { return {g->n_}; }
+        uint32_t size() const { return g->n_; }
+    };
+    struct EdgesRange {
+        const TreeGraph* g;
+        struct It {
+            uint32_t i;
+            edge operator*() const { return edge{i}; }
+            It& operator++() { ++i; return *this; }
+            It operator++(int) { It tmp = *this; ++i; return tmp; }
+            bool operator!=(It o) const { return i != o.i; }
+            bool operator==(It o) const { return i == o.i; }
+        };
+        It begin() const { return {0}; }
+        It end() const { return {uint32_t(g->src_.size())}; }
+        uint32_t size() const { return g->src_.size(); }
     };
     
     // OGDF-style member access (lazy evaluation - zero sync overhead)
     NodesRange nodes{this};
     EdgesRange edges{this};
 
-    node firstNode() const { return numberOfNodes() > 0 ? node{0u} : node{}; }
+    node firstNode() const { return n_ > 0 ? node{0u} : node{}; }
 };
 
 class StaticSPQRTree {
@@ -597,85 +517,61 @@ private:
     std::unique_ptr<spqr_rust::RustSPQRResult> result_;
     std::unique_ptr<FlatData> ownedFlat_;
     spqr_rust::SpqrTreeFlatView view_;
+    std::vector<uint32_t> parents_;
     TreeGraph tree_;
     const Graph* gccGraph_ = nullptr;
 
-    mutable std::vector<uint32_t> virtualAtChild_;
-    mutable std::vector<uint32_t> virtualAtParent_;
+    mutable std::unordered_map<uint64_t, uint32_t> virtualIndex_;
     mutable bool virtualIndexBuilt_ = false;
-    mutable bool virtualIndexFinalized_ = false;
+
+    static uint64_t packTreePair_(uint32_t from, uint32_t to) {
+        return (static_cast<uint64_t>(from) << 32) | static_cast<uint64_t>(to);
+    }
 
     void buildVirtualIndex_() const {
         if (virtualIndexBuilt_) return;
-        if (virtualIndexFinalized_)
-            throw std::logic_error("SPQR virtual lookup was released after its final consumer");
-        virtualAtChild_.assign(view_.numNodes, UINT32_MAX);
-        virtualAtParent_.assign(view_.numNodes, UINT32_MAX);
+        virtualIndex_.reserve(view_.numNodes * 2);
         for (uint32_t tn = 0; tn < view_.numNodes; ++tn) {
             uint32_t s = view_.skeletonOffsets[tn];
             uint32_t e = view_.skeletonOffsets[tn + 1];
             for (uint32_t i = s; i < e; ++i) {
                 const auto& se = view_.skeletonEdges[i];
                 if (se.real_edge == UINT32_MAX) {
-                    if (se.twin_tree_node >= view_.numNodes) continue;
-                    const uint32_t twin = static_cast<uint32_t>(se.twin_tree_node);
-                    if (view_.nodeParents[tn] == twin) {
-                        uint32_t& slot = virtualAtChild_[tn];
-                        if (slot == UINT32_MAX) slot = i;
-                    } else if (view_.nodeParents[twin] == tn) {
-                        uint32_t& slot = virtualAtParent_[twin];
-                        if (slot == UINT32_MAX) slot = i;
-                    }
+                    virtualIndex_.emplace(packTreePair_(tn, se.twin_tree_node), i);
                 }
             }
         }
         virtualIndexBuilt_ = true;
     }
 
-    void buildTree(TreeGraph::BuildMode mode = TreeGraph::BuildMode::FullAdjacency) {
-        tree_.build(view_.numNodes, view_.nodeParents, view_.childrenOffsets,
-                    view_.children, view_.root, mode);
-    }
-    uint32_t findVirtualIndex_(tree_node from, tree_node to) const {
-        buildVirtualIndex_();
-        if (from.idx >= view_.numNodes || to.idx >= view_.numNodes) return UINT32_MAX;
-        if (view_.nodeParents[from.idx] == to.idx) return virtualAtChild_[from.idx];
-        if (view_.nodeParents[to.idx] == from.idx) return virtualAtParent_[to.idx];
-        return UINT32_MAX;
+    void buildTree() {
+        parents_.resize(view_.numNodes);
+        for (uint32_t i = 0; i < view_.numNodes; ++i) parents_[i] = view_.nodeParents[i];
+        tree_.build(view_.numNodes, parents_);
     }
     edge findVirtual(tree_node from, tree_node to) const {
-        const uint32_t index = findVirtualIndex_(from, to);
-        if (index == UINT32_MAX) return INVALID_EDGE;
+        buildVirtualIndex_();
+        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
+        if (it == virtualIndex_.end()) return INVALID_EDGE;
         // Return LOCAL index within the from-skeleton
-        return edge{index - view_.skeletonOffsets[from.idx]};
+        return edge{it->second - view_.skeletonOffsets[from.idx]};
     }
     // Return GLOBAL edge index (unique across all skeletons) for use as map key
     edge findVirtualGlobal(tree_node from, tree_node to) const {
-        const uint32_t index = findVirtualIndex_(from, to);
-        return index == UINT32_MAX ? INVALID_EDGE : edge{index};
+        buildVirtualIndex_();
+        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
+        if (it == virtualIndex_.end()) return INVALID_EDGE;
+        return edge{it->second};
     }
 
 public:
     enum class NodeType { SNode, PNode, RNode };
     using SkeletonEdge = ::SkeletonEdge;
-
-    bool virtualLookupBuilt() const { return virtualIndexBuilt_; }
-    std::size_t virtualLookupSlots() const {
-        return virtualAtChild_.size() + virtualAtParent_.size();
-    }
-    void releaseVirtualLookupFinal() {
-        std::vector<uint32_t>().swap(virtualAtChild_);
-        std::vector<uint32_t>().swap(virtualAtParent_);
-        virtualIndexBuilt_ = false;
-        virtualIndexFinalized_ = true;
-    }
     
-    explicit StaticSPQRTree(
-        const Graph& g,
-        TreeGraph::BuildMode mode = TreeGraph::BuildMode::FullAdjacency)
+    explicit StaticSPQRTree(const Graph& g)
         : result_(std::make_unique<spqr_rust::RustSPQRResult>(g.raw())),
           view_(*result_),
-          gccGraph_(&g) { buildTree(mode); }
+          gccGraph_(&g) { buildTree(); }
 
     /**
      * Build via SP-Compress + Reconstruct
@@ -685,6 +581,18 @@ public:
      */
     StaticSPQRTree(const Graph& g, const uint8_t* contractible, uint32_t contractible_len)
         : result_(buildViaSpCompress_(g, contractible, contractible_len)),
+          view_(*result_),
+          gccGraph_(&g) {
+        buildTree();
+    }
+
+    StaticSPQRTree(const Graph& g,
+                   const uint8_t* contractible,
+                   uint32_t contractible_len,
+                   SpCompressStats* out_stats,
+                   SpCompressTimings* out_timings)
+        : result_(buildViaSpCompress_(
+              g, contractible, contractible_len, out_stats, out_timings)),
           view_(*result_),
           gccGraph_(&g) {
         buildTree();
@@ -719,17 +627,39 @@ private:
             contractible_len);
     }
 
+    static std::unique_ptr<spqr_rust::RustSPQRResult> buildViaSpCompress_(
+        const Graph& g,
+        const uint8_t* contractible,
+        uint32_t contractible_len,
+        SpCompressStats* out_stats,
+        SpCompressTimings* out_timings)
+    {
+        const uint32_t n_nodes = static_cast<uint32_t>(g.numberOfNodes());
+        const uint32_t n_edges = static_cast<uint32_t>(g.numberOfEdges());
+        std::vector<SpCompressInputEdge> in_edges;
+        in_edges.reserve(n_edges);
+        for (uint32_t i = 0; i < n_edges; ++i) {
+            const uint32_t u = spqr_graph_edge_src(g.raw().raw(), i);
+            const uint32_t v = spqr_graph_edge_dst(g.raw().raw(), i);
+            in_edges.push_back(SpCompressInputEdge{u, v, i});
+        }
+        return std::make_unique<spqr_rust::RustSPQRResult>(
+            n_nodes,
+            in_edges.empty() ? nullptr : in_edges.data(),
+            n_edges,
+            n_edges == 0 ? 0u : n_edges - 1u,
+            contractible,
+            contractible_len,
+            out_stats,
+            out_timings);
+    }
+
 public:
     tree_node rootNode() const { return node{view_.root}; }
     uint32_t numberOfNodes() const { return view_.numNodes; }
     NodeType typeOf(tree_node tn) const { return view_.nodeTypes[tn.idx] == 0 ? NodeType::SNode : view_.nodeTypes[tn.idx] == 1 ? NodeType::PNode : NodeType::RNode; }
     const TreeGraph& tree() const { return tree_; }
-    tree_node parent(tree_node tn) const {
-        if (view_.nodeParents == nullptr || tn.idx >= view_.numNodes)
-            return INVALID_NODE;
-        const uint32_t parentId = view_.nodeParents[tn.idx];
-        return parentId < view_.numNodes ? tree_node{parentId} : INVALID_NODE;
-    }
+    tree_node parent(tree_node tn) const { return node{parents_[tn.idx]}; }
 
 
     const spqr_rust::SpqrTreeFlatView& flatView() const { return view_; }
@@ -817,12 +747,12 @@ public:
         
         struct NodesRange {
             uint32_t n;
-            struct It { 
-                uint32_t i; 
-                node operator*() const { return node{i}; } 
-                It& operator++() { ++i; return *this; } 
+            struct It {
+                uint32_t i;
+                node operator*() const { return node{i}; }
+                It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
-                bool operator!=(It o) const { return i != o.i; } 
+                bool operator!=(It o) const { return i != o.i; }
             };
             It begin() const { return {0}; }
             It end() const { return {n}; }
@@ -832,12 +762,12 @@ public:
         
         struct EdgesRange {
             uint32_t off, end_;
-            struct It { 
-                uint32_t i; 
-                edge operator*() const { return edge{i}; } 
-                It& operator++() { ++i; return *this; } 
+            struct It {
+                uint32_t i;
+                edge operator*() const { return edge{i}; }
+                It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
-                bool operator!=(It o) const { return i != o.i; } 
+                bool operator!=(It o) const { return i != o.i; }
             };
             It begin() const { return {off}; }
             It end() const { return {end_}; }
@@ -913,7 +843,7 @@ class Graph;
 
 struct edge {
     uint32_t idx;
-    const Graph* g;  
+    const Graph* g;
     
     constexpr edge() : idx(UINT32_MAX), g(nullptr) {}
     constexpr edge(uint32_t i) : idx(i), g(nullptr) {}
@@ -1268,17 +1198,17 @@ public:
     
     struct BCTreeGraph {
         uint32_t n_;
-        struct NodesRange { 
-            uint32_t n; 
-            struct It { 
-                uint32_t i; 
-                node operator*() const { return node{i}; } 
+        struct NodesRange {
+            uint32_t n;
+            struct It {
+                uint32_t i;
+                node operator*() const { return node{i}; }
                 It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
                 bool operator!=(It o) const { return i != o.i; }
                 bool operator==(It o) const { return i == o.i; }
-            }; 
-            It begin() const { return {0}; } 
+            };
+            It begin() const { return {0}; }
             It end() const { return {n}; }
             uint32_t size() const { return n; }
         };
@@ -1292,34 +1222,20 @@ public:
 using tree_node = node;
 
 class TreeGraph {
-public:
-    enum class BuildMode { FullAdjacency, EdgeOnly };
-
-private:
     uint32_t n_ = 0;
     std::vector<uint32_t> parents_, src_, tgt_;
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> adj_;
-    bool adjacencyMaterialized_ = true;
-
 public:
-    void build(uint32_t n, const uint32_t* parents,
-               BuildMode mode = BuildMode::FullAdjacency) {
-        n_ = n;
-        parents_.clear();
-        if (n != 0) parents_.assign(parents, parents + n);
-        src_.clear(); tgt_.clear();
-        adjacencyMaterialized_ = mode == BuildMode::FullAdjacency;
-        if (adjacencyMaterialized_) adj_.assign(n, {});
-        else adj_.clear();
+    void build(uint32_t n, const std::vector<uint32_t>& parents) {
+        n_ = n; parents_ = parents; src_.clear(); tgt_.clear();
+        adj_.assign(n, {});
         for (uint32_t i = 0; i < n; ++i) {
-            if (parents_[i] != UINT32_MAX && parents_[i] != i) {
+            if (parents[i] != UINT32_MAX && parents[i] != i) {
                 uint32_t eIdx = src_.size();
-                src_.push_back(parents_[i]);
+                src_.push_back(parents[i]);
                 tgt_.push_back(i);
-                if (adjacencyMaterialized_) {
-                    adj_[parents_[i]].push_back({i, eIdx});
-                    adj_[i].push_back({parents_[i], eIdx});
-                }
+                adj_[parents[i]].push_back({i, eIdx});
+                adj_[i].push_back({parents[i], eIdx});
             }
         }
     }
@@ -1329,22 +1245,17 @@ public:
     node target(edge e) const { return node{tgt_[e.idx]}; }
     template<typename F>
     void forEachAdj(node v, F&& f) const {
-        if (!adjacencyMaterialized_)
-            throw std::logic_error("TreeGraph adjacency was not materialized for this writer-only view");
         for (auto& [neighbor, eIdx] : adj_[v.idx]) {
             f(node{neighbor}, edge{eIdx});
         }
     }
-
-    bool adjacencyMaterialized() const { return adjacencyMaterialized_; }
-    std::size_t adjacencyOuterCapacity() const { return adj_.capacity(); }
     
     // Zero-overhead ranges - size computed on access
     struct NodesRange {
         const TreeGraph* g;
-        struct It { 
-            uint32_t i; 
-            node operator*() const { return node{i}; } 
+        struct It {
+            uint32_t i;
+            node operator*() const { return node{i}; }
             It& operator++() { ++i; return *this; }
             It operator++(int) { It tmp = *this; ++i; return tmp; }
             bool operator!=(It o) const { return i != o.i; }
@@ -1356,9 +1267,9 @@ public:
     };
     struct EdgesRange {
         const TreeGraph* g;
-        struct It { 
-            uint32_t i; 
-            edge operator*() const { return edge{i}; } 
+        struct It {
+            uint32_t i;
+            edge operator*() const { return edge{i}; }
             It& operator++() { ++i; return *this; }
             It operator++(int) { It tmp = *this; ++i; return tmp; }
             bool operator!=(It o) const { return i != o.i; }
@@ -1377,79 +1288,50 @@ public:
 class StaticSPQRTree {
     std::unique_ptr<spqr_rust::RustSPQRResult> result_;
     spqr_rust::SpqrTreeFlatView view_;
+    std::vector<uint32_t> parents_;
     TreeGraph tree_;
 
-    mutable std::vector<uint32_t> virtualAtChild_;
-    mutable std::vector<uint32_t> virtualAtParent_;
+    mutable std::unordered_map<uint64_t, uint32_t> virtualIndex_;
     mutable bool virtualIndexBuilt_ = false;
-    mutable bool virtualIndexFinalized_ = false;
+
+    static uint64_t packTreePair_(uint32_t from, uint32_t to) {
+        return (static_cast<uint64_t>(from) << 32) | static_cast<uint64_t>(to);
+    }
 
     void buildVirtualIndex_() const {
         if (virtualIndexBuilt_) return;
-        if (virtualIndexFinalized_)
-            throw std::logic_error("SPQR virtual lookup was released after its final consumer");
-        virtualAtChild_.assign(view_.numNodes, UINT32_MAX);
-        virtualAtParent_.assign(view_.numNodes, UINT32_MAX);
+        virtualIndex_.reserve(view_.numNodes * 2);
         for (uint32_t tn = 0; tn < view_.numNodes; ++tn) {
             uint32_t s = view_.skeletonOffsets[tn];
             uint32_t e = view_.skeletonOffsets[tn + 1];
             for (uint32_t i = s; i < e; ++i) {
                 const auto& se = view_.skeletonEdges[i];
                 if (se.real_edge == UINT32_MAX) {
-                    if (se.twin_tree_node >= view_.numNodes) continue;
-                    const uint32_t twin = static_cast<uint32_t>(se.twin_tree_node);
-                    if (view_.nodeParents[tn] == twin) {
-                        uint32_t& slot = virtualAtChild_[tn];
-                        if (slot == UINT32_MAX) slot = i;
-                    } else if (view_.nodeParents[twin] == tn) {
-                        uint32_t& slot = virtualAtParent_[twin];
-                        if (slot == UINT32_MAX) slot = i;
-                    }
+                    virtualIndex_.emplace(packTreePair_(tn, se.twin_tree_node), i);
                 }
             }
         }
         virtualIndexBuilt_ = true;
     }
 
-    void buildTree(TreeGraph::BuildMode mode = TreeGraph::BuildMode::FullAdjacency) {
-        tree_.build(view_.numNodes, view_.nodeParents, mode);
-    }
-    uint32_t findVirtualIndex_(tree_node from, tree_node to) const {
-        buildVirtualIndex_();
-        if (from.idx >= view_.numNodes || to.idx >= view_.numNodes) return UINT32_MAX;
-        if (view_.nodeParents[from.idx] == to.idx) return virtualAtChild_[from.idx];
-        if (view_.nodeParents[to.idx] == from.idx) return virtualAtParent_[to.idx];
-        return UINT32_MAX;
-    }
+    void buildTree() { parents_.resize(view_.numNodes); for (uint32_t i = 0; i < view_.numNodes; ++i) parents_[i] = view_.nodeParents[i]; tree_.build(view_.numNodes, parents_); }
     edge findVirtual(tree_node from, tree_node to) const {
-        const uint32_t index = findVirtualIndex_(from, to);
-        if (index == UINT32_MAX) return INVALID_EDGE;
-        return edge{index - view_.skeletonOffsets[from.idx]};
+        buildVirtualIndex_();
+        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
+        if (it == virtualIndex_.end()) return INVALID_EDGE;
+        return edge{it->second - view_.skeletonOffsets[from.idx]};
     }
     edge findVirtualGlobal(tree_node from, tree_node to) const {
-        const uint32_t index = findVirtualIndex_(from, to);
-        return index == UINT32_MAX ? INVALID_EDGE : edge{index};
+        buildVirtualIndex_();
+        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
+        if (it == virtualIndex_.end()) return INVALID_EDGE;
+        return edge{it->second};
     }
 public:
     enum class NodeType { SNode, PNode, RNode };
     using SkeletonEdge = ::SkeletonEdge;
-
-    bool virtualLookupBuilt() const { return virtualIndexBuilt_; }
-    std::size_t virtualLookupSlots() const {
-        return virtualAtChild_.size() + virtualAtParent_.size();
-    }
-    void releaseVirtualLookupFinal() {
-        std::vector<uint32_t>().swap(virtualAtChild_);
-        std::vector<uint32_t>().swap(virtualAtParent_);
-        virtualIndexBuilt_ = false;
-        virtualIndexFinalized_ = true;
-    }
     
-    explicit StaticSPQRTree(
-        const Graph& g,
-        TreeGraph::BuildMode mode = TreeGraph::BuildMode::FullAdjacency)
-        : result_(std::make_unique<spqr_rust::RustSPQRResult>(g.raw())),
-          view_(*result_) { buildTree(mode); }
+    explicit StaticSPQRTree(const Graph& g) : result_(std::make_unique<spqr_rust::RustSPQRResult>(g.raw())), view_(*result_) { buildTree(); }
 
     /**
      * Build via SP-Compress + Reconstruct.
@@ -1462,7 +1344,7 @@ public:
      * just all vertices that are not BCcut vertices)
      *
      * The SPQR tree returned is isomorphic to that of the regular
-     * constructor StaticSPQRTree(const Graph&) (modulo as permutation of skeleton 
+     * constructor StaticSPQRTree(const Graph&) (modulo as permutation of skeleton
      * edges and children).
      */
     StaticSPQRTree(const Graph& g, const uint8_t* contractible, uint32_t contractible_len)
@@ -1503,12 +1385,7 @@ public:
     uint32_t numberOfNodes() const { return view_.numNodes; }
     NodeType typeOf(tree_node tn) const { return view_.nodeTypes[tn.idx] == 0 ? NodeType::SNode : view_.nodeTypes[tn.idx] == 1 ? NodeType::PNode : NodeType::RNode; }
     const TreeGraph& tree() const { return tree_; }
-    tree_node parent(tree_node tn) const {
-        if (view_.nodeParents == nullptr || tn.idx >= view_.numNodes)
-            return INVALID_NODE;
-        const uint32_t parentId = view_.nodeParents[tn.idx];
-        return parentId < view_.numNodes ? tree_node{parentId} : INVALID_NODE;
-    }
+    tree_node parent(tree_node tn) const { return node{parents_[tn.idx]}; }
 
     const spqr_rust::SpqrTreeFlatView& flatView() const { return view_; }
     
@@ -1552,9 +1429,9 @@ public:
 
     public:
         SkeletonGraph(const spqr_rust::SpqrTreeFlatView& view, tree_node tn)
-            : view_(view), tn_(tn), 
+            : view_(view), tn_(tn),
               nNodes_(view.skeletonNumNodes[tn.idx]),
-              edgeOff_(view.skeletonOffsets[tn.idx]), 
+              edgeOff_(view.skeletonOffsets[tn.idx]),
               edgeEnd_(view.skeletonOffsets[tn.idx + 1]) {}
         
         uint32_t numberOfNodes() const { return nNodes_; }
@@ -1575,12 +1452,12 @@ public:
         
         struct NodesRange {
             uint32_t n;
-            struct It { 
-                uint32_t i; 
-                node operator*() const { return node{i}; } 
-                It& operator++() { ++i; return *this; } 
+            struct It {
+                uint32_t i;
+                node operator*() const { return node{i}; }
+                It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
-                bool operator!=(It o) const { return i != o.i; } 
+                bool operator!=(It o) const { return i != o.i; }
             };
             It begin() const { return {0}; }
             It end() const { return {n}; }
@@ -1590,12 +1467,12 @@ public:
         
         struct EdgesRange {
             uint32_t off, end_;
-            struct It { 
-                uint32_t i; 
-                edge operator*() const { return edge{i}; } 
-                It& operator++() { ++i; return *this; } 
+            struct It {
+                uint32_t i;
+                edge operator*() const { return edge{i}; }
+                It& operator++() { ++i; return *this; }
                 It operator++(int) { It tmp = *this; ++i; return tmp; }
-                bool operator!=(It o) const { return i != o.i; } 
+                bool operator!=(It o) const { return i != o.i; }
             };
             It begin() const { return {off}; }
             It end() const { return {end_}; }
@@ -1659,8 +1536,8 @@ inline uint32_t connectedComponents(const Graph& g, NA& comp) {
     return cc.count();
 }
 
-} 
-} 
+}
+}
 
 namespace spqr {
 

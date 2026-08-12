@@ -4,91 +4,35 @@ use crate::{
     SpqrResult,
 };
 
-pub(crate) enum CoreNodeMapper {
-    Dense(Vec<u32>),
-    Sparse {
-        keys: Vec<u32>,
-        vals: Vec<u32>,
-        mask: usize,
-    },
-    SortedCoreNodes,
+pub(crate) struct CoreNodeMapper {
+    remap: Vec<u32>,
 }
 
 impl CoreNodeMapper {
     pub(crate) fn new(n_orig: usize, inv: &[NodeId]) -> Self {
-        const MIN_DENSE_NODES: usize = 4096;
-        const MAX_DENSE_OVERHEAD: usize = 8;
-        const MIN_SPARSE_NODES: usize = 1024;
-
-        let dense_limit = inv.len().saturating_mul(MAX_DENSE_OVERHEAD);
-        if n_orig <= MIN_DENSE_NODES || n_orig <= dense_limit {
-            let mut remap = vec![u32::MAX; n_orig];
-            for (idx, v) in inv.iter().enumerate() {
-                remap[v.idx()] = idx as u32;
-            }
-            return Self::Dense(remap);
+        let mut remap = vec![u32::MAX; n_orig];
+        for (idx, v) in inv.iter().enumerate() {
+            let slot = remap
+                .get_mut(v.idx())
+                .expect("core node outside block-local node range");
+            assert_eq!(*slot, u32::MAX, "duplicate node in core_nodes");
+            *slot = idx as u32;
         }
-
-        if inv.len() >= MIN_SPARSE_NODES {
-            let mut cap = 1usize;
-            let need = inv.len().saturating_mul(2).max(1);
-            while cap < need {
-                cap <<= 1;
-            }
-            let mut keys = vec![u32::MAX; cap];
-            let mut vals = vec![u32::MAX; cap];
-            let mask = cap - 1;
-            for (idx, v) in inv.iter().enumerate() {
-                let mut slot = Self::hash_u32(v.0) & mask;
-                while keys[slot] != u32::MAX {
-                    slot = (slot + 1) & mask;
-                }
-                keys[slot] = v.0;
-                vals[slot] = idx as u32;
-            }
-            return Self::Sparse { keys, vals, mask };
-        }
-
-        debug_assert!(inv.windows(2).all(|w| w[0].0 < w[1].0));
-        Self::SortedCoreNodes
-    }
-
-    #[inline(always)]
-    fn hash_u32(mut x: u32) -> usize {
-        x ^= x >> 16;
-        x = x.wrapping_mul(0x7feb_352d);
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x846c_a68b);
-        x ^= x >> 16;
-        x as usize
+        Self { remap }
     }
 
     #[inline]
-    pub(crate) fn lookup(&self, inv: &[NodeId], original: u32) -> u32 {
-        match self {
-            Self::Dense(remap) => {
-                let mapped = remap[original as usize];
-                debug_assert!(mapped != u32::MAX);
-                mapped
-            }
-            Self::Sparse { keys, vals, mask } => {
-                let mut slot = Self::hash_u32(original) & *mask;
-                loop {
-                    let key = keys[slot];
-                    if key == original {
-                        return vals[slot];
-                    }
-                    if key == u32::MAX {
-                        panic!("core edge endpoint missing from sparse core node map");
-                    }
-                    slot = (slot + 1) & *mask;
-                }
-            }
-            Self::SortedCoreNodes => {
-                inv.binary_search_by_key(&original, |v| v.0)
-                    .expect("core edge endpoint missing from core_nodes") as u32
-            }
-        }
+    pub(crate) fn lookup(&self, _inv: &[NodeId], original: u32) -> u32 {
+        let mapped = *self
+            .remap
+            .get(original as usize)
+            .expect("core edge endpoint outside block-local node range");
+        assert_ne!(
+            mapped,
+            u32::MAX,
+            "core edge endpoint missing from core_nodes"
+        );
+        mapped
     }
 }
 
@@ -242,6 +186,24 @@ mod tests {
     use super::*;
     use crate::sp_compress::types::InputEdge;
     use crate::EdgeId;
+
+    #[test]
+    fn core_node_mapper_uses_block_local_dense_ids() {
+        let inv = [NodeId(7), NodeId(2), NodeId(15)];
+        let mapper = CoreNodeMapper::new(16, &inv);
+
+        assert_eq!(mapper.lookup(&inv, 7), 0);
+        assert_eq!(mapper.lookup(&inv, 2), 1);
+        assert_eq!(mapper.lookup(&inv, 15), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "core edge endpoint missing from core_nodes")]
+    fn core_node_mapper_rejects_missing_endpoint() {
+        let inv = [NodeId(1), NodeId(3)];
+        let mapper = CoreNodeMapper::new(4, &inv);
+        let _ = mapper.lookup(&inv, 2);
+    }
 
     fn mk_input(n_nodes: u32, edges: &[(u32, u32)], contractible_set: &[u32]) -> CompressionInput {
         let mut input = CompressionInput {

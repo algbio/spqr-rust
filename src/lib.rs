@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 
+use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
@@ -38,6 +39,41 @@ pub(crate) fn spqr_thread_count() -> usize {
     })
 }
 
+struct StackValues {
+    values: Vec<i32>,
+}
+
+impl StackValues {
+    fn new(capacity: usize) -> Self {
+        let mut values = Vec::with_capacity(capacity.max(1));
+        values.push(0);
+        Self { values }
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, index: usize) {
+        if self.values.len() <= index {
+            self.values.push(0);
+        }
+    }
+}
+
+impl Index<usize> for StackValues {
+    type Output = i32;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.values[index]
+    }
+}
+
+impl IndexMut<usize> for StackValues {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.values[index]
+    }
+}
+
 pub mod biconnected;
 pub mod connected;
 #[allow(unsafe_code)]
@@ -55,7 +91,6 @@ pub use connected::{
 };
 pub use wide_biconnected::{WideBCTree, WideBCTreeError, WideBlock, WideCsrGraph};
 
-use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
 
@@ -718,6 +753,82 @@ struct StackEdge {
     eid: u32,
 }
 
+#[inline]
+fn canonical_pair_key(a: u32, b: u32) -> u64 {
+    let lo = a.min(b) as u64;
+    let hi = a.max(b) as u64;
+    (lo << 32) | hi
+}
+
+#[inline(always)]
+fn stable_radix_pass_8bit<T, F>(
+    source: &[T],
+    target: &mut [T],
+    pass: usize,
+    radix_byte: &F,
+    histogram: &mut [usize; 256],
+) where
+    T: Copy,
+    F: Fn(&T, usize) -> usize,
+{
+    histogram.fill(0);
+    for value in source {
+        histogram[radix_byte(value, pass)] += 1;
+    }
+
+    let mut offset = 0usize;
+    for bucket in histogram.iter_mut() {
+        let count = *bucket;
+        *bucket = offset;
+        offset += count;
+    }
+    for &value in source {
+        let bucket = radix_byte(&value, pass);
+        target[histogram[bucket]] = value;
+        histogram[bucket] += 1;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn stable_radix_sort_8bit<T, F>(
+    values: &mut [T],
+    scratch: &mut [T],
+    passes: usize,
+    radix_byte: F,
+) where
+    T: Copy,
+    F: Fn(&T, usize) -> usize,
+{
+    debug_assert_eq!(values.len(), scratch.len());
+    let mut histogram = [0usize; 256];
+    for pass in 0..passes {
+        if pass & 1 == 0 {
+            stable_radix_pass_8bit(values, scratch, pass, &radix_byte, &mut histogram);
+        } else {
+            stable_radix_pass_8bit(scratch, values, pass, &radix_byte, &mut histogram);
+        }
+    }
+    if passes & 1 != 0 {
+        values.copy_from_slice(scratch);
+    }
+}
+
+fn stable_radix_sort_by_key<T, F>(values: &mut [T], passes: usize, key: F)
+where
+    T: Copy,
+    F: Fn(T) -> u64,
+{
+    if values.len() <= 1 {
+        return;
+    }
+    debug_assert!(passes <= 8);
+
+    let mut scratch = vec![values[0]; values.len()];
+    stable_radix_sort_8bit(values, &mut scratch, passes, |value, pass| {
+        ((key(*value) >> (pass * 8)) & 0xff) as usize
+    });
+}
+
 #[derive(Clone, Debug)]
 struct SplitComponent {
     edges: Vec<StackEdge>,
@@ -779,7 +890,8 @@ fn extract_parallel_p_bonds_from_quotient(
         let (a, b) = if u <= v { (u, v) } else { (v, u) };
         keyed_edges.push((a, b, i));
     }
-    keyed_edges.sort_unstable();
+    // i already grows, so a stable radix sort on the pair keeps the (a, b, i) order
+    stable_radix_sort_by_key(&mut keyed_edges, 8, |(a, b, _)| canonical_pair_key(a, b));
 
     let mut consumed_qedge = vec![false; pre_p_labels.len()];
     let mut pos = 0usize;
@@ -1227,22 +1339,24 @@ fn build_spqr_tree_filtered_impl(
 
     let mut pretriconn_chain_comps: Vec<SplitComponent> = Vec::new();
     let mut pretriconn_quotient_node_inv: Option<Vec<u32>> = None;
-    let base_wg = owned_wg.as_ref().unwrap_or(graph);
-    let labels = if relabel_edges {
-        Some(weid_to_label.as_slice())
-    } else {
-        None
-    };
-    let mut analysis_next_virtual = next_virtual;
-    let analysis =
-        group_parallel_p_bonds_only_before_triconn(base_wg, labels, &mut analysis_next_virtual);
-    if !analysis.chain_components.is_empty() {
-        owned_wg = Some(analysis.quotient);
-        pretriconn_quotient_node_inv = Some(analysis.quotient_node_inv);
-        weid_to_label = analysis.quotient_labels;
-        relabel_edges = true;
-        next_virtual = analysis_next_virtual;
-        pretriconn_chain_comps = analysis.chain_components;
+    if !assume_no_non_loop_multi_edges {
+        let base_wg = owned_wg.as_ref().unwrap_or(graph);
+        let labels = if relabel_edges {
+            Some(weid_to_label.as_slice())
+        } else {
+            None
+        };
+        let mut analysis_next_virtual = next_virtual;
+        let analysis =
+            group_parallel_p_bonds_only_before_triconn(base_wg, labels, &mut analysis_next_virtual);
+        if !analysis.chain_components.is_empty() {
+            owned_wg = Some(analysis.quotient);
+            pretriconn_quotient_node_inv = Some(analysis.quotient_node_inv);
+            weid_to_label = analysis.quotient_labels;
+            relabel_edges = true;
+            next_virtual = analysis_next_virtual;
+            pretriconn_chain_comps = analysis.chain_components;
+        }
     }
 
     let wg = owned_wg.as_ref().unwrap_or(graph);
@@ -1334,7 +1448,7 @@ fn build_spqr_tree_filtered_impl(
     add_timing!(t_combine_us, t_combine);
 
     let t_merge = Instant::now();
-    merge_same_type_components(&mut all, m);
+    let component_types = merge_same_type_components(&mut all, m);
     if let Some(t) = timings.as_mut() {
         t.c_merged_components = all.len() as u64;
         t.c_virtual_id_span = next_virtual.saturating_sub(m as u32) as u64;
@@ -1355,7 +1469,7 @@ fn build_spqr_tree_filtered_impl(
     add_timing!(t_merge_us, t_merge);
 
     let t_assemble = Instant::now();
-    let tree = assemble_spqr_tree(graph, &all, next_virtual);
+    let tree = assemble_spqr_tree(graph, &all, &component_types, next_virtual);
     if let Some(t) = timings.as_mut() {
         t.c_tree_nodes = tree.len() as u64;
         t.c_tree_edges = tree.children.len() as u64;
@@ -1521,34 +1635,28 @@ fn split_multi_edges(
     }
 
     #[inline]
-    fn pair_key(a: u32, b: u32) -> u64 {
-        let lo = a.min(b) as u64;
-        let hi = a.max(b) as u64;
-        (lo << 32) | hi
-    }
-
-    #[inline]
     fn key_endpoints(key: u64) -> (u32, u32) {
         ((key >> 32) as u32, key as u32)
     }
 
     fn emit_parallel_group(
         key: u64,
-        eids: &[u32],
+        pair_edges: &[PairEdge],
         graph: &Graph,
         next_virtual: &mut u32,
         p_comps: &mut Vec<SplitComponent>,
         consumed: &mut [bool],
         synthetic: &mut Vec<(u32, u32, u32)>,
     ) {
-        if eids.len() < 2 {
+        if pair_edges.len() < 2 {
             return;
         }
         let (a, b) = key_endpoints(key);
         let vid = *next_virtual;
         *next_virtual += 1;
-        let mut edges: Vec<StackEdge> = Vec::with_capacity(eids.len() + 1);
-        for &eid in eids {
+        let mut edges: Vec<StackEdge> = Vec::with_capacity(pair_edges.len() + 1);
+        for pair_edge in pair_edges {
+            let eid = pair_edge.eid;
             let e = graph.edge(EdgeId(eid));
             edges.push(StackEdge {
                 src: e.src.0,
@@ -1578,7 +1686,7 @@ fn split_multi_edges(
         }
         let e = graph.edge(EdgeId(i as u32));
         pairs.push(PairEdge {
-            key: pair_key(e.src.0, e.dst.0),
+            key: canonical_pair_key(e.src.0, e.dst.0),
             eid: i as u32,
         });
     }
@@ -1586,97 +1694,26 @@ fn split_multi_edges(
     let mut consumed = vec![false; m];
     let mut synthetic = Vec::new();
 
-    const MIN_PAR_SORT_EDGES: usize = 1_000_000;
-    let threads = spqr_thread_count().min(pairs.len().max(1));
-    if threads > 1 && pairs.len() >= MIN_PAR_SORT_EDGES {
-        let chunk = pairs.len().div_ceil(threads);
-        thread::scope(|scope| {
-            for chunk_pairs in pairs.chunks_mut(chunk) {
-                scope.spawn(move || {
-                    chunk_pairs.sort_unstable_by_key(|pe| (pe.key, pe.eid));
-                });
-            }
-        });
-
-        let mut ranges = Vec::new();
-        let mut start = 0usize;
-        while start < pairs.len() {
-            let end = (start + chunk).min(pairs.len());
-            ranges.push((start, end));
-            start = end;
+    // edge ids come in order, so a stable radix sort gives the same (pair, eid) order
+    stable_radix_sort_by_key(&mut pairs, 8, |pair| pair.key);
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let key = pairs[i].key;
+        let start = i;
+        i += 1;
+        while i < pairs.len() && pairs[i].key == key {
+            i += 1;
         }
-
-        let mut heap = std::collections::BinaryHeap::new();
-        for (chunk_id, &(start, end)) in ranges.iter().enumerate() {
-            if start < end {
-                let pe = pairs[start];
-                heap.push(std::cmp::Reverse((pe.key, pe.eid, chunk_id, start)));
-            }
-        }
-
-        let mut current_key: Option<u64> = None;
-        let mut current_eids: Vec<u32> = Vec::new();
-        while let Some(std::cmp::Reverse((key, eid, chunk_id, pos))) = heap.pop() {
-            if current_key != Some(key) {
-                if let Some(prev_key) = current_key {
-                    emit_parallel_group(
-                        prev_key,
-                        &current_eids,
-                        graph,
-                        next_virtual,
-                        &mut p_comps,
-                        &mut consumed,
-                        &mut synthetic,
-                    );
-                }
-                current_key = Some(key);
-                current_eids.clear();
-            }
-            current_eids.push(eid);
-
-            let next_pos = pos + 1;
-            let (_, end) = ranges[chunk_id];
-            if next_pos < end {
-                let pe = pairs[next_pos];
-                heap.push(std::cmp::Reverse((pe.key, pe.eid, chunk_id, next_pos)));
-            }
-        }
-        if let Some(prev_key) = current_key {
+        if i - start >= 2 {
             emit_parallel_group(
-                prev_key,
-                &current_eids,
+                key,
+                &pairs[start..i],
                 graph,
                 next_virtual,
                 &mut p_comps,
                 &mut consumed,
                 &mut synthetic,
             );
-        }
-    } else {
-        pairs.sort_unstable_by_key(|pe| (pe.key, pe.eid));
-        let mut i = 0usize;
-        while i < pairs.len() {
-            let key = pairs[i].key;
-            let start = i;
-            i += 1;
-            while i < pairs.len() && pairs[i].key == key {
-                i += 1;
-            }
-            if i - start >= 2 {
-                let mut eids = Vec::with_capacity(i - start);
-                for pe in &pairs[start..i] {
-                    eids.push(pe.eid);
-                }
-                emit_parallel_group(
-                    key,
-                    &eids,
-                    graph,
-                    next_virtual,
-                    &mut p_comps,
-                    &mut consumed,
-                    &mut synthetic,
-                );
-            }
         }
     }
 
@@ -1894,13 +1931,13 @@ fn triconn_decompose(
     }
 
     // Pass 2: Place edges into phi buckets
-    let mut bkt_flat: Vec<u32> = vec![0; total_edges];
+    me_adj_p.resize(total_edges, 0);
     let mut phi_write: Vec<u32> = phi_offsets[..=(maxb as usize)].to_vec();
     for i in 0..m {
         let phi = edge_phi[i];
         if phi >= 1 && phi <= maxb {
             let pos = phi_write[phi as usize] as usize;
-            bkt_flat[pos] = i as u32;
+            me_adj_p[pos] = i as u32;
             phi_write[phi as usize] += 1;
         }
     }
@@ -1909,22 +1946,25 @@ fn triconn_decompose(
     drop(edge_phi);
 
     // Pass 3: Build oadj_flat from sorted buckets
-    let mut oadj_flat: Vec<u32> = vec![0; total_edges];
+    me_hi_slot.resize(total_edges, 0);
     let mut oadj_write: Vec<u32> = oadj_offsets[..n].to_vec();
     for phi in 1..=(maxb as usize) {
         let start = phi_offsets[phi] as usize;
         let end = phi_offsets[phi + 1] as usize;
         for idx in start..end {
-            let ei = bkt_flat[idx];
+            let ei = me_adj_p[idx];
             let src = esrc[ei as usize] as usize;
             let pos = oadj_write[src] as usize;
-            oadj_flat[pos] = ei;
+            me_hi_slot[pos] = ei;
             oadj_write[src] += 1;
         }
     }
-    drop(bkt_flat);
     drop(phi_offsets);
     drop(oadj_write);
+
+    std::mem::swap(&mut me_hi_slot, &mut al_prev);
+    me_adj_p.clear();
+    me_hi_slot.clear();
 
     let mut startf = vec![false; m];
     let mut hp_init: Vec<(u32, i32, u32)> =
@@ -1955,7 +1995,7 @@ fn triconn_decompose(
                 pfs.pop();
                 continue;
             }
-            let ei = oadj_flat[oadj_offsets[v] as usize + fr.idx] as usize;
+            let ei = al_prev[oadj_offsets[v] as usize + fr.idx] as usize;
             fr.idx += 1;
             let w = edst[ei];
             if np {
@@ -1977,14 +2017,14 @@ fn triconn_decompose(
         }
     }
 
-    let mut o2n = vec![0i32; n + 1];
     for v in 0..n {
-        o2n[number[v] as usize] = newnum[v];
+        nodeat[number[v] as usize] = v as u32;
     }
     for v in 0..n {
-        lp1[v] = o2n[lp1[v] as usize];
-        lp2[v] = o2n[lp2[v] as usize];
+        lp1[v] = newnum[nodeat[lp1[v] as usize] as usize];
+        lp2[v] = newnum[nodeat[lp2[v] as usize] as usize];
     }
+    drop(number);
     for v in 0..n {
         nodeat[newnum[v] as usize] = v as u32;
     }
@@ -1995,11 +2035,11 @@ fn triconn_decompose(
     }
     for v in 0..n {
         for idx in oadj_offsets[v] as usize..oadj_offsets[v + 1] as usize {
-            let ei = oadj_flat[idx];
+            let ei = al_prev[idx];
             let slot = al_edge.len() as u32;
             al_edge.push(ei);
             al_next.push(INVALID);
-            al_prev.push(ah_tail[v]);
+            al_prev[idx] = ah_tail[v];
             if ah_tail[v] != INVALID {
                 al_next[ah_tail[v] as usize] = slot;
             } else {
@@ -2136,11 +2176,24 @@ fn triconn_decompose(
     }
 
     let tsz = 2 * (m + n) + 2;
-    let mut th = vec![0i32; tsz];
-    let mut ta = vec![0i32; tsz];
-    let mut tb = vec![0i32; tsz];
+    let initial_stack = tsz.min(1 << 20);
+    let mut th = StackValues::new(initial_stack);
+    let mut ta = StackValues::new(initial_stack);
+    let mut tb = StackValues::new(initial_stack);
     let mut top: usize = 0;
     ta[0] = -1;
+
+    macro_rules! push_stack_slot {
+        () => {{
+            if top + 1 >= tsz {
+                panic!("SPQR stack is too large");
+            }
+            top += 1;
+            th.ensure_slot(top);
+            ta.ensure_slot(top);
+            tb.ensure_slot(top);
+        }};
+    }
 
     let mut estack: Vec<u32> = Vec::with_capacity(m + n);
     let mut comps: Vec<SplitComponent> = Vec::new();
@@ -2193,17 +2246,17 @@ fn triconn_decompose(
                             break;
                         }
                     }
-                    top += 1;
+                    push_stack_slot!();
                     th[top] = y;
                     ta[top] = lp1[w as usize];
                     tb[top] = bv;
                 } else {
-                    top += 1;
+                    push_stack_slot!();
                     th[top] = newnum[w as usize] + nd_arr[w as usize] - 1;
                     ta[top] = lp1[w as usize];
                     tb[top] = vn;
                 }
-                top += 1;
+                push_stack_slot!();
                 ta[top] = -1;
             }
             cs[idx].after = true;
@@ -2548,12 +2601,12 @@ fn triconn_decompose(
                             break;
                         }
                     }
-                    top += 1;
+                    push_stack_slot!();
                     th[top] = y;
                     ta[top] = wn;
                     tb[top] = bv;
                 } else {
-                    top += 1;
+                    push_stack_slot!();
                     th[top] = vn;
                     ta[top] = wn;
                     tb[top] = vn;
@@ -2716,66 +2769,86 @@ fn combine_components_parallel(
 }
 
 fn split_internal_parallels(comp: SplitComponent, next_virtual: &mut u32) -> Vec<SplitComponent> {
+    #[derive(Clone, Copy)]
+    struct PairEdge {
+        key: u64,
+        edge: StackEdge,
+    }
+
+    // most components are tiny. Check them on the stack, capped at 64 edges
     if comp.edges.len() <= 64 {
-        let mut verts = [0u32; 128];
-        let mut vert_len = 0usize;
-        for e in &comp.edges {
-            if !verts[..vert_len].contains(&e.src) {
-                verts[vert_len] = e.src;
-                vert_len += 1;
-            }
-            if !verts[..vert_len].contains(&e.dst) {
-                verts[vert_len] = e.dst;
-                vert_len += 1;
+        let mut vertices = [0u32; 128];
+        let mut vertex_count = 0usize;
+        for edge in &comp.edges {
+            for vertex in [edge.src, edge.dst] {
+                if !vertices[..vertex_count].contains(&vertex) {
+                    vertices[vertex_count] = vertex;
+                    vertex_count += 1;
+                }
             }
         }
-        if vert_len <= 2 {
+        if vertex_count <= 2 {
             return vec![comp];
         }
 
-        let mut pairs = [(0u32, 0u32); 64];
-        for (idx, e) in comp.edges.iter().enumerate() {
-            pairs[idx] = if e.src <= e.dst {
-                (e.src, e.dst)
-            } else {
-                (e.dst, e.src)
-            };
+        let mut has_internal_parallel = false;
+        'outer: for i in 0..comp.edges.len() {
+            let key = canonical_pair_key(comp.edges[i].src, comp.edges[i].dst);
+            for other in &comp.edges[i + 1..] {
+                if canonical_pair_key(other.src, other.dst) == key {
+                    has_internal_parallel = true;
+                    break 'outer;
+                }
+            }
         }
-        let pair_slice = &mut pairs[..comp.edges.len()];
-        pair_slice.sort_unstable();
-        let has_internal_parallel = pair_slice.windows(2).any(|w| w[0] == w[1]);
         if !has_internal_parallel {
             return vec![comp];
         }
     }
 
-    let mut verts: HashMap<u32, ()> = HashMap::new();
+    let mut vertices = Vec::with_capacity(comp.edges.len().saturating_mul(2));
+    let mut pairs = Vec::with_capacity(comp.edges.len());
     for e in &comp.edges {
-        verts.insert(e.src, ());
-        verts.insert(e.dst, ());
+        vertices.push(e.src);
+        vertices.push(e.dst);
+        pairs.push(PairEdge {
+            key: canonical_pair_key(e.src, e.dst),
+            edge: *e,
+        });
     }
-    if verts.len() <= 2 {
+    stable_radix_sort_by_key(&mut vertices, 4, |v| v as u64);
+    let vertex_count = vertices
+        .iter()
+        .enumerate()
+        .filter(|&(i, v)| i == 0 || vertices[i - 1] != *v)
+        .count();
+    if vertex_count <= 2 {
         return vec![comp];
     }
-    let mut groups: HashMap<(u32, u32), Vec<StackEdge>> = HashMap::new();
-    for &e in &comp.edges {
-        let (a, b) = if e.src <= e.dst {
-            (e.src, e.dst)
-        } else {
-            (e.dst, e.src)
-        };
-        groups.entry((a, b)).or_default().push(e);
-    }
-    if !groups.values().any(|g| g.len() >= 2) {
+    stable_radix_sort_by_key(&mut pairs, 8, |pair| pair.key);
+    if !pairs
+        .windows(2)
+        .any(|window| window[0].key == window[1].key)
+    {
         return vec![comp];
     }
+
     let mut result: Vec<SplitComponent> = Vec::new();
     let mut remainder_edges: Vec<StackEdge> = Vec::new();
-    for (&(a, b), es) in groups.iter() {
-        if es.len() >= 2 {
+    let mut pos = 0usize;
+    while pos < pairs.len() {
+        let key = pairs[pos].key;
+        let mut end = pos + 1;
+        while end < pairs.len() && pairs[end].key == key {
+            end += 1;
+        }
+        if end - pos >= 2 {
+            let a = (key >> 32) as u32;
+            let b = key as u32;
             let vid = *next_virtual;
             *next_virtual += 1;
-            let mut bond_edges = es.clone();
+            let mut bond_edges = Vec::with_capacity(end - pos + 1);
+            bond_edges.extend(pairs[pos..end].iter().map(|pair| pair.edge));
             bond_edges.push(StackEdge {
                 src: a,
                 dst: b,
@@ -2792,8 +2865,9 @@ fn split_internal_parallels(comp: SplitComponent, next_virtual: &mut u32) -> Vec
                 eid: vid,
             });
         } else {
-            remainder_edges.push(es[0]);
+            remainder_edges.push(pairs[pos].edge);
         }
+        pos = end;
     }
     result.push(SplitComponent {
         edges: remainder_edges,
@@ -2828,17 +2902,31 @@ fn classify_component(comp: &SplitComponent) -> SpqrNodeType {
         return SpqrNodeType::R;
     }
 
-    let mut deg: HashMap<u32, u32> = HashMap::new();
+    let mut endpoints = Vec::with_capacity(comp.edges.len().saturating_mul(2));
     for e in &comp.edges {
-        *deg.entry(e.src).or_default() += 1;
-        *deg.entry(e.dst).or_default() += 1;
+        endpoints.push(e.src);
+        endpoints.push(e.dst);
     }
-    let v = deg.len();
+    stable_radix_sort_by_key(&mut endpoints, 4, |v| v as u64);
+
+    let mut v = 0usize;
+    let mut all_degree_two = true;
+    let mut pos = 0usize;
+    while pos < endpoints.len() {
+        let node = endpoints[pos];
+        let mut end = pos + 1;
+        while end < endpoints.len() && endpoints[end] == node {
+            end += 1;
+        }
+        v += 1;
+        all_degree_two &= end - pos == 2;
+        pos = end;
+    }
     let e = comp.edges.len();
     if v == 2 && e >= 2 {
         return SpqrNodeType::P;
     }
-    if e == v && e >= 3 && deg.values().all(|&d| d == 2) {
+    if e == v && e >= 3 && all_degree_two {
         return SpqrNodeType::S;
     }
     SpqrNodeType::R
@@ -2988,12 +3076,17 @@ fn merge_same_type_components(comps: &mut Vec<SplitComponent>, m: usize) -> Vec<
     new_types
 }
 
-fn assemble_spqr_tree(graph: &Graph, components: &[SplitComponent], next_virtual: u32) -> SpqrTree {
+fn assemble_spqr_tree(
+    graph: &Graph,
+    components: &[SplitComponent],
+    component_types: &[SpqrNodeType],
+    next_virtual: u32,
+) -> SpqrTree {
     let m = graph.num_edges();
     let base = m as u32;
 
     let mut builder = SpqrTreeBuilder::new(m);
-    let component_types = classify_components_parallel(components);
+    assert_eq!(components.len(), component_types.len());
     let mut dense_seen = vec![0u32; graph.num_nodes()];
     let mut dense_local = vec![0u32; graph.num_nodes()];
     let mut dense_stamp = 1u32;
@@ -4330,5 +4423,168 @@ mod tests {
 
         assert_eq!(t1.len(), t2.len());
         assert_eq!(t1.len(), t3.len());
+    }
+
+    #[test]
+    fn test_radix_quotient_groups_are_stable() {
+        let mut pairs = vec![9, 9, 2, 1, 7, 8, 1, 2, 9, 9];
+        let mut labels = vec![10, 11, 12, 13, 14];
+        let mut components = Vec::new();
+        let mut next_virtual = 100;
+
+        extract_parallel_p_bonds_from_quotient(
+            &mut pairs,
+            &mut labels,
+            &mut components,
+            &mut next_virtual,
+        );
+
+        assert_eq!(next_virtual, 102);
+        assert_eq!(components.len(), 2);
+        assert_eq!(
+            components[0]
+                .edges
+                .iter()
+                .map(|edge| edge.eid)
+                .collect::<Vec<_>>(),
+            vec![11, 13, 100]
+        );
+        assert_eq!(
+            components[1]
+                .edges
+                .iter()
+                .map(|edge| edge.eid)
+                .collect::<Vec<_>>(),
+            vec![10, 14, 101]
+        );
+        assert_eq!(pairs, vec![1, 2, 9, 9, 7, 8]);
+        assert_eq!(labels, vec![100, 101, 12]);
+    }
+
+    #[test]
+    fn test_radix_multi_edge_split_is_stable() {
+        let mut graph = Graph::with_capacity(4, 6);
+        graph.add_nodes(4);
+        graph.add_edge(NodeId(2), NodeId(1));
+        graph.add_edge(NodeId(0), NodeId(3));
+        graph.add_edge(NodeId(1), NodeId(2));
+        graph.add_edge(NodeId(3), NodeId(0));
+        graph.add_edge(NodeId(0), NodeId(1));
+        graph.add_edge(NodeId(3), NodeId(3));
+        let self_loops = [false, false, false, false, false, true];
+        let mut next_virtual = 6;
+
+        let (components, synthetic, consumed) = split_multi_edges(
+            &graph,
+            &mut next_virtual,
+            SelfLoopFlags::from_slice(&self_loops),
+        );
+
+        assert_eq!(next_virtual, 8);
+        assert_eq!(synthetic, vec![(0, 3, 6), (1, 2, 7)]);
+        assert_eq!(
+            components
+                .iter()
+                .map(|component| {
+                    component
+                        .edges
+                        .iter()
+                        .map(|edge| edge.eid)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+            vec![vec![1, 3, 6], vec![0, 2, 7]]
+        );
+        assert_eq!(consumed, vec![true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn test_large_component_radix_classification_and_split() {
+        let p = SplitComponent {
+            edges: (0..65)
+                .map(|eid| StackEdge {
+                    src: 4,
+                    dst: 8,
+                    eid,
+                })
+                .collect(),
+            pole_a: 4,
+            pole_b: 8,
+        };
+        assert_eq!(classify_component(&p), SpqrNodeType::P);
+
+        let s = SplitComponent {
+            edges: (0..65)
+                .map(|eid| StackEdge {
+                    src: eid,
+                    dst: (eid + 1) % 65,
+                    eid,
+                })
+                .collect(),
+            pole_a: 0,
+            pole_b: 1,
+        };
+        assert_eq!(classify_component(&s), SpqrNodeType::S);
+
+        let r = SplitComponent {
+            edges: (0..65)
+                .map(|eid| StackEdge {
+                    src: 0,
+                    dst: eid + 1,
+                    eid,
+                })
+                .collect(),
+            pole_a: 0,
+            pole_b: 1,
+        };
+        assert_eq!(classify_component(&r), SpqrNodeType::R);
+
+        let mut with_internal_parallel = p;
+        with_internal_parallel.edges.push(StackEdge {
+            src: 8,
+            dst: 12,
+            eid: 65,
+        });
+        with_internal_parallel.edges.push(StackEdge {
+            src: 12,
+            dst: 4,
+            eid: 66,
+        });
+        let mut next_virtual = 100;
+        let parts = split_internal_parallels(with_internal_parallel, &mut next_virtual);
+        assert_eq!(next_virtual, 101);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(classify_component(&parts[0]), SpqrNodeType::P);
+        assert_eq!(classify_component(&parts[1]), SpqrNodeType::S);
+        assert_eq!(parts[0].edges.last().unwrap().eid, 100);
+        assert_eq!(
+            parts[0].edges[..65]
+                .iter()
+                .map(|edge| edge.eid)
+                .collect::<Vec<_>>(),
+            (0..65).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_raw_no_multi_radix_path() {
+        let graph = make_k4();
+        let result = build_spqr_raw_no_multi_edges(&graph);
+        let report = verify::verify_spqr_tree_with_options(
+            &graph,
+            &result.tree,
+            verify::VerifyOptions {
+                require_reduced: false,
+            },
+        );
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(result.tree.count_by_type(), (0, 0, 1));
+
+        let mut with_loop = make_cycle(3);
+        with_loop.add_edge(NodeId(1), NodeId(1));
+        let result = build_spqr_raw_no_multi_edges(&with_loop);
+        assert_eq!(result.self_loops, vec![EdgeId(3)]);
+        assert_eq!(result.tree.count_by_type(), (1, 0, 0));
+        assert!(!result.tree.tree_node_of_edge(EdgeId(3)).is_valid());
     }
 }

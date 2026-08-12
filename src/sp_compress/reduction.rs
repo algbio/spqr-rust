@@ -653,25 +653,30 @@ fn materialize(
 
         if phase == 0 {
             mat_stack.last_mut().unwrap().1 = 1;
+            let mut previous = INVALID_PNODE;
             let mut c = left_kid;
             while c != INVALID_PNODE {
                 mat_stack.push((c, 0));
-                c = arena.pool[c as usize].next;
+                let next = arena.next_child(p, previous, c);
+                previous = c;
+                c = next;
             }
             continue;
         }
 
         mat_resolved.clear();
+        let mut previous = INVALID_PNODE;
         let mut c = left_kid;
         while c != INVALID_PNODE {
+            let next = arena.next_child(p, previous, c);
             let cn = &arena.pool[c as usize];
-            let next = cn.next;
             if cn.kind == PK_ATOMIC {
                 mat_resolved.push(make_child_edge(cn.edge_id));
             } else {
                 let mm: SpNodeId = cn.edge_id.0 as SpNodeId;
                 mat_resolved.push(make_child_macro(mm));
             }
+            previous = c;
             c = next;
         }
 
