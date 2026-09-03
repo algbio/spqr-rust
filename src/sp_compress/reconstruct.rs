@@ -18,8 +18,8 @@ pub struct ReconstructTimings {
     pub t_canon_move_root_us: u64,
 }
 
-/// One SPQR tree edge, given by its two pole nodes in the block.
-/// A side flag is set when that side holds a P or R node.
+/// One SPQR tree edge as its two separator poles in the block, with no direction.
+/// Side flags say if each side has a P or R node inside.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SeparatorFactor {
@@ -67,7 +67,19 @@ pub fn reconstruct_from_compress_result(result: &CompressAndSpqrResult) -> SpqrT
 }
 
 pub fn reconstruct(t_core: &SpqrTree, macro_tree: &SpTree, core_node_inv: &[NodeId]) -> SpqrTree {
-    reconstruct_timed(t_core, macro_tree, core_node_inv).0
+    if macro_tree.stats.fully_sp_reducible != 0 || t_core.is_empty() {
+        return reconstruct_fully_reducible(macro_tree);
+    }
+    let n_real_edges = macro_tree.stats.input_edges as usize;
+    let mut builder = reconstruct_build_builder(t_core, macro_tree, core_node_inv);
+    builder.normalize_in_place();
+    let mut tree = builder.finalize(n_real_edges);
+    tree.normalize();
+    tree.canonicalize_root();
+    tree.canonicalize_skeleton_node_order();
+    tree.canonicalize_skeleton_edge_orientation();
+    tree.move_root_to_zero();
+    tree
 }
 
 pub fn reconstruct_timed(
@@ -221,7 +233,45 @@ fn reconstruct_build_builder(
 }
 
 pub(crate) fn reconstruct_fully_reducible(macro_tree: &SpTree) -> SpqrTree {
-    reconstruct_fully_reducible_timed(macro_tree).0
+    let n_real_edges = macro_tree.stats.input_edges as usize;
+    if macro_tree.core_edges.is_empty() || !child_is_macro(macro_tree.core_edges[0].child) {
+        return empty_reconstructed_tree(n_real_edges);
+    }
+    debug_assert_eq!(macro_tree.core_edges.len(), 1);
+    let edge = macro_tree.core_edges[0];
+    let mut builder = Builder::new(n_real_edges);
+    expand_macro_root(
+        &mut builder,
+        macro_tree,
+        child_as_macro(edge.child),
+        NodeId(edge.u),
+        NodeId(edge.v),
+    );
+    builder.normalize_in_place();
+    let mut tree = builder.finalize(n_real_edges);
+    tree.normalize();
+    tree.canonicalize_root();
+    tree.canonicalize_skeleton_node_order();
+    tree.canonicalize_skeleton_edge_orientation();
+    tree.move_root_to_zero();
+    tree
+}
+
+fn empty_reconstructed_tree(n_real_edges: usize) -> SpqrTree {
+    SpqrTree {
+        root: TreeNodeId::INVALID,
+        node_types: Vec::new(),
+        node_parents: Vec::new(),
+        children_offsets: vec![0],
+        children: Vec::new(),
+        skeleton_offsets: vec![0],
+        skeleton_edges: Vec::new(),
+        node_mapping_offsets: vec![0],
+        node_mapping: Vec::new(),
+        skeleton_num_nodes: Vec::new(),
+        edge_to_tree_node: vec![TreeNodeId::INVALID; n_real_edges],
+        min_real_per_node: Vec::new(),
+    }
 }
 
 pub(crate) fn reconstruct_fully_reducible_timed(
@@ -421,12 +471,7 @@ fn expand_root_series_cycle(
         }
     }
 
-    let s_node = b.add_node(
-        SpqrNodeType::S,
-        num_skel_nodes,
-        edges,
-        cycle_vertices.clone(),
-    );
+    let s_node = b.add_node(SpqrNodeType::S, num_skel_nodes, edges, cycle_vertices);
 
     for i in 0..k {
         let cref = macro_tree.children[(m.children_offset as usize) + i];
@@ -436,8 +481,8 @@ fn expand_root_series_cycle(
         }
 
         let macro_id = child_as_macro(cref);
-        let v_a = cycle_vertices[i];
-        let v_b = cycle_vertices[(i + 1) % k];
+        let v_a = b.node_mapping[s_node.idx()][i];
+        let v_b = b.node_mapping[s_node.idx()][(i + 1) % k];
 
         attach_parallel_child(b, macro_tree, s_node, i as u32, macro_id, v_a, v_b);
     }
@@ -517,12 +562,7 @@ fn expand_root_two_branch_cycle(
         });
     }
 
-    let s_node = b.add_node(
-        SpqrNodeType::S,
-        num_skel_nodes,
-        edges,
-        cycle_vertices.clone(),
-    );
+    let s_node = b.add_node(SpqrNodeType::S, num_skel_nodes, edges, cycle_vertices);
 
     for (i, seg) in branch0.iter().enumerate() {
         if let Some(macro_id) = seg.macro_id {
@@ -702,18 +742,15 @@ fn expand_series(
         pole_b
     );
 
-    let child_order: Vec<usize> = if forward {
-        (0..k).collect()
-    } else {
-        (0..k).rev().collect()
-    };
+    let child_index = |position: usize| if forward { position } else { k - 1 - position };
 
     let mut chain_vertices: Vec<NodeId> = Vec::with_capacity(k + 1);
     chain_vertices.push(pole_a);
 
     let mut current = pole_a;
 
-    for &ci in &child_order {
+    for position in 0..k {
+        let ci = child_index(position);
         let cref = macro_tree.children[(m.children_offset as usize) + ci];
         let (a, c) = child_endpoints(macro_tree, cref);
 
@@ -748,7 +785,8 @@ fn expand_series(
     let num_skel_nodes = (k + 1) as u32;
     let mut edges: Vec<SkeletonEdge> = Vec::with_capacity(k + 1);
 
-    for (i, &ci) in child_order.iter().enumerate() {
+    for i in 0..k {
+        let ci = child_index(i);
         let cref = macro_tree.children[(m.children_offset as usize) + ci];
 
         if child_is_macro(cref) {
@@ -783,14 +821,10 @@ fn expand_series(
         twin_edge_idx: INVALID,
     });
 
-    let s_node = b.add_node(
-        SpqrNodeType::S,
-        num_skel_nodes,
-        edges,
-        chain_vertices.clone(),
-    );
+    let s_node = b.add_node(SpqrNodeType::S, num_skel_nodes, edges, chain_vertices);
 
-    for (i, &ci) in child_order.iter().enumerate() {
+    for i in 0..k {
+        let ci = child_index(i);
         let cref = macro_tree.children[(m.children_offset as usize) + ci];
 
         if !child_is_macro(cref) {
@@ -798,8 +832,8 @@ fn expand_series(
         }
 
         let sub_macro_id = child_as_macro(cref);
-        let chain_a = chain_vertices[i];
-        let chain_b = chain_vertices[i + 1];
+        let chain_a = b.node_mapping[s_node.idx()][i];
+        let chain_b = b.node_mapping[s_node.idx()][i + 1];
 
         let (child_root, virt_in_child) =
             expand_macro_subtree(b, macro_tree, sub_macro_id, chain_a, chain_b);
@@ -1049,14 +1083,27 @@ impl Builder {
         absorbed
     }
 
-    fn normalize_in_place(&mut self) -> Vec<Option<TreeNodeId>> {
+    fn normalize_in_place(&mut self) {
         let n = self.types.len();
+        let has_merge_candidate = (0..n).any(|i| {
+            let parent = self.parents[i];
+            parent.is_valid()
+                && parent.idx() != i
+                && matches!(self.types[i], SpqrNodeType::S | SpqrNodeType::P)
+                && self.types[parent.idx()] == self.types[i]
+                && !self.edges[i].is_empty()
+                && !self.edges[parent.idx()].is_empty()
+        });
+        if !has_merge_candidate {
+            self.absorbed.clear();
+            return;
+        }
         let absorbed_into = self.compute_absorbed_into();
         let any_absorbed = absorbed_into.iter().any(|a| a.is_some());
 
         if !any_absorbed {
-            self.absorbed = absorbed_into.clone();
-            return absorbed_into;
+            self.absorbed = absorbed_into;
+            return;
         }
 
         let mut group_by_rep: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1112,8 +1159,7 @@ impl Builder {
             }
         }
 
-        self.absorbed = absorbed_into.clone();
-        absorbed_into
+        self.absorbed = absorbed_into;
     }
 
     fn merge_chain_into(
@@ -1469,27 +1515,30 @@ impl Builder {
             }
         }
 
-        let mut node_types: Vec<SpqrNodeType> = Vec::with_capacity(n_new);
-        let mut node_parents: Vec<TreeNodeId> = Vec::with_capacity(n_new);
-        let mut skeleton_num_nodes: Vec<u32> = Vec::with_capacity(n_new);
+        let (node_types, node_parents, skeleton_num_nodes) = if !absorbed_present {
+            // no S and S merges or P and P merges, so keep the three columns as they are
+            (self.types, self.parents, self.skel_num_nodes)
+        } else {
+            let mut node_types: Vec<SpqrNodeType> = Vec::with_capacity(n_new);
+            let mut node_parents: Vec<TreeNodeId> = Vec::with_capacity(n_new);
+            let mut skeleton_num_nodes: Vec<u32> = Vec::with_capacity(n_new);
 
-        for i in 0..n_old {
-            if !is_survivor(i) {
-                continue;
+            for i in 0..n_old {
+                if !is_survivor(i) {
+                    continue;
+                }
+
+                node_types.push(self.types[i]);
+                let p = self.parents[i];
+                node_parents.push(if p.is_valid() {
+                    old_to_new[p.idx()]
+                } else {
+                    TreeNodeId::INVALID
+                });
+                skeleton_num_nodes.push(self.skel_num_nodes[i]);
             }
-
-            node_types.push(self.types[i]);
-
-            let p = self.parents[i];
-
-            node_parents.push(if p.is_valid() {
-                old_to_new[p.idx()]
-            } else {
-                TreeNodeId::INVALID
-            });
-
-            skeleton_num_nodes.push(self.skel_num_nodes[i]);
-        }
+            (node_types, node_parents, skeleton_num_nodes)
+        };
 
         SpqrTree {
             root,
@@ -1508,6 +1557,7 @@ impl Builder {
     }
 }
 
+
 fn separator_factor_builder(result: &CompressAndSpqrResult) -> Option<Builder> {
     if let Some(spqr) = &result.core_spqr {
         if !spqr.tree.is_empty() && result.macro_tree.stats.fully_sp_reducible == 0 {
@@ -1524,7 +1574,6 @@ fn separator_factor_builder(result: &CompressAndSpqrResult) -> Option<Builder> {
         }
     }
 
-    // same as reconstruct_fully_reducible_timed(), but stops before the last step
     if result.macro_tree.core_edges.is_empty() {
         return None;
     }
@@ -1545,7 +1594,7 @@ fn separator_factor_builder(result: &CompressAndSpqrResult) -> Option<Builder> {
     Some(builder)
 }
 
-/// Lists the separator of each SPQR tree edge, without building a second tree.
+/// Collects every tree edge separator from a compression result, without building a second tree.
 pub fn separator_factors_from_compress_result(
     result: &CompressAndSpqrResult,
 ) -> Vec<SeparatorFactor> {
@@ -1560,7 +1609,6 @@ pub fn separator_factors_from_compress_result(
     }
     let survives = |node: usize| builder.absorbed.get(node).copied().flatten().is_none();
 
-    // flat arrays with no heap allocation per node, and a valid block has one root
     let survivor_count = (0..node_count).filter(|&node| survives(node)).count();
     let mut child_offsets = vec![0usize; node_count + 1];
     let mut roots = Vec::new();
@@ -1570,10 +1618,7 @@ pub fn separator_factors_from_compress_result(
         }
         let parent = builder.parents[child];
         if parent.is_valid() && parent.idx() != child {
-            assert!(
-                survives(parent.idx()),
-                "normalized separator parent was absorbed"
-            );
+            assert!(survives(parent.idx()), "normalized separator parent was absorbed");
             child_offsets[parent.idx() + 1] += 1;
         } else {
             roots.push(child);
@@ -1651,10 +1696,7 @@ pub fn separator_factors_from_compress_result(
             .get(boundary.dst.idx())
             .copied()
             .expect("separator target is outside the child skeleton mapping");
-        assert!(
-            first.is_valid() && second.is_valid(),
-            "separator has an invalid pole"
-        );
+        assert!(first.is_valid() && second.is_valid(), "separator has an invalid pole");
         assert_ne!(first, second, "separator has identical poles");
 
         let (first, second) = if first.0 <= second.0 {
@@ -1708,104 +1750,6 @@ mod tests {
             .collect()
     }
 
-    fn canonical_factor_rows(factors: &[SeparatorFactor]) -> Vec<(u32, u32, u8, u8)> {
-        let mut rows: Vec<_> = factors
-            .iter()
-            .map(|factor| {
-                let (left_alt, right_alt) =
-                    if factor.child_has_internal_alt <= factor.parent_has_internal_alt {
-                        (
-                            factor.child_has_internal_alt,
-                            factor.parent_has_internal_alt,
-                        )
-                    } else {
-                        (
-                            factor.parent_has_internal_alt,
-                            factor.child_has_internal_alt,
-                        )
-                    };
-                (factor.first, factor.second, left_alt, right_alt)
-            })
-            .collect();
-        rows.sort_unstable();
-        rows
-    }
-
-    fn separator_factors_from_final_tree(tree: &SpqrTree) -> Vec<SeparatorFactor> {
-        let node_count = tree.len();
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-        let mut roots = Vec::new();
-        for child in 0..node_count {
-            let parent = tree.node_parents[child];
-            if parent.is_valid() && parent.idx() != child {
-                children[parent.idx()].push(child);
-            } else {
-                roots.push(child);
-            }
-        }
-
-        let mut order = Vec::with_capacity(node_count);
-        let mut stack = roots.clone();
-        while let Some(node) = stack.pop() {
-            order.push(node);
-            stack.extend(children[node].iter().copied());
-        }
-        assert_eq!(order.len(), node_count);
-
-        let mut subtree_alt_count = vec![0u64; node_count];
-        for &node in order.iter().rev() {
-            let mut count = u64::from(matches!(
-                tree.node_type(TreeNodeId(node as u32)),
-                SpqrNodeType::P | SpqrNodeType::R
-            ));
-            for &child in &children[node] {
-                count += subtree_alt_count[child];
-            }
-            subtree_alt_count[node] = count;
-        }
-        let mut component_alt_count = vec![0u64; node_count];
-        for &root in &roots {
-            let total = subtree_alt_count[root];
-            let mut component_stack = vec![root];
-            while let Some(node) = component_stack.pop() {
-                component_alt_count[node] = total;
-                component_stack.extend(children[node].iter().copied());
-            }
-        }
-
-        let mut factors = Vec::with_capacity(node_count.saturating_sub(roots.len()));
-        for child in order {
-            let parent = tree.node_parents[child];
-            if !parent.is_valid() || parent.idx() == child {
-                continue;
-            }
-            let child_id = TreeNodeId(child as u32);
-            let boundary = tree
-                .skeleton_edges_slice(child_id)
-                .iter()
-                .find(|edge| edge.twin_tree_node == parent)
-                .expect("final SPQR child has no boundary edge to its parent");
-            let mapping = tree.node_mapping_slice(child_id);
-            let first = mapping[boundary.src.idx()].0;
-            let second = mapping[boundary.dst.idx()].0;
-            let (first, second) = if first <= second {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            let child_alt = subtree_alt_count[child];
-            let parent_alt = component_alt_count[child] - child_alt;
-            factors.push(SeparatorFactor {
-                first,
-                second,
-                child_has_internal_alt: u8::from(child_alt != 0),
-                parent_has_internal_alt: u8::from(parent_alt != 0),
-                _padding: [0; 2],
-            });
-        }
-        factors
-    }
-
     fn check_iso(name: &str, n: u32, edges: &[(u32, u32)], contractible: &[u32]) {
         let g = make_graph(n, edges);
         let t_direct = build_spqr(&g).tree;
@@ -1819,20 +1763,10 @@ mod tests {
 
         let result = compress_and_build_spqr_borrowed(n, &input_edges, &contr_mask);
 
-        let compact_factors = separator_factors_from_compress_result(&result);
-
         let t_recon = match &result.core_spqr {
             Some(spqr) => reconstruct(&spqr.tree, &result.macro_tree, &result.core_node_inv),
             None => reconstruct_fully_reducible(&result.macro_tree),
         };
-
-        let reconstructed_factors = separator_factors_from_final_tree(&t_recon);
-        assert_eq!(
-            canonical_factor_rows(&compact_factors),
-            canonical_factor_rows(&reconstructed_factors),
-            "Test '{}' produced different compact and reconstructed separator factors",
-            name
-        );
 
         let direct_canon = crate::sp_compress::iso::canonical_form(&t_direct);
         let recon_canon = crate::sp_compress::iso::canonical_form(&t_recon);

@@ -343,6 +343,11 @@ uint32_t spqr_graph_num_nodes(const SpqrGraphFFI* graph);
 uint32_t spqr_graph_num_edges(const SpqrGraphFFI* graph);
 uint32_t spqr_graph_edge_src(const SpqrGraphFFI* graph, uint32_t edge_id);
 uint32_t spqr_graph_edge_dst(const SpqrGraphFFI* graph, uint32_t edge_id);
+bool spqr_graph_copy_edge_endpoints(const SpqrGraphFFI* graph,
+                                    const uint32_t* edge_ids,
+                                    uint32_t count,
+                                    uint32_t* out_src,
+                                    uint32_t* out_dst);
 uint32_t spqr_graph_degree(const SpqrGraphFFI* graph, uint32_t node);
 
 uint32_t spqr_graph_adj_cursor(const SpqrGraphFFI* graph, uint32_t node);
@@ -424,6 +429,7 @@ void spqr_bc_bulk_export(const SpqrBCTreeFFI* bc,
 // SPQR tree
 
 SpqrResult* spqr_build(const SpqrGraphFFI* graph);  // graph should be biconnected
+SpqrResult* spqr_build_no_multi_edges(const SpqrGraphFFI* graph);  // graph already has no parallel edges
 void spqr_result_free(SpqrResult* result);
 
 const SpqrTree* spqr_result_tree(const SpqrResult* result);
@@ -548,6 +554,9 @@ inline GraphPtr make_graph(uint32_t node_capacity=0, uint32_t edge_capacity=0) {
 }
 inline SpqrResultPtr build_spqr(const SpqrGraphFFI* graph) {
     return SpqrResultPtr(spqr_build(graph));
+}
+inline SpqrResultPtr build_spqr_no_multi_edges(const SpqrGraphFFI* graph) {
+    return SpqrResultPtr(spqr_build_no_multi_edges(graph));
 }
 inline BCTreePtr build_bc_tree(const SpqrGraphFFI* graph) {
     return BCTreePtr(spqr_bc_tree_build(graph));

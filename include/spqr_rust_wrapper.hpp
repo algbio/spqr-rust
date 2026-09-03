@@ -181,8 +181,19 @@ enum class SPQRNodeType : uint8_t {
 
 class RustSPQRResult {
 public:
+    // Takes over a Rust result that already holds the full tree
+    explicit RustSPQRResult(SpqrResult* owned_result)
+        : result_(owned_result) {
+        if (!result_) throw std::runtime_error("Cannot adopt a null SPQR result");
+    }
+
     explicit RustSPQRResult(const RustGraph& graph)
-        : result_(spqr_build(graph.raw())) {
+        : RustSPQRResult(graph, false) {}
+
+    RustSPQRResult(const RustGraph& graph, bool graph_has_no_parallel_edges)
+        : result_(graph_has_no_parallel_edges
+              ? spqr_build_no_multi_edges(graph.raw())
+              : spqr_build(graph.raw())) {
         if (!result_) throw std::runtime_error("Failed to build SPQR tree");
     }
 
@@ -196,6 +207,33 @@ public:
               n_nodes, edges, edges_len, max_original_edge_id, contractible, contractible_len)) {
         if (!result_) {
             throw std::runtime_error("sp_compress_reconstruct_ffi failed");
+        }
+    }
+
+    RustSPQRResult(const RustGraph& graph,
+                   const uint8_t* contractible,
+                   uint32_t contractible_len)
+        : result_(sp_compress_reconstruct_graph_ffi(
+              graph.raw(), contractible, contractible_len)) {
+        if (!result_) {
+            throw std::runtime_error("sp_compress_reconstruct_graph_ffi failed");
+        }
+    }
+
+    RustSPQRResult(const RustGraph& graph,
+                   const uint8_t* contractible,
+                   uint32_t contractible_len,
+                   SpCompressStats* out_stats,
+                   SpCompressTimings* out_timings)
+        : result_(out_timings
+              ? sp_compress_reconstruct_graph_with_timings_ffi(
+                    graph.raw(), contractible, contractible_len,
+                    out_stats, out_timings)
+              : sp_compress_reconstruct_graph_with_stats_ffi(
+                    graph.raw(), contractible, contractible_len, out_stats)) {
+        if (!result_) {
+            throw std::runtime_error(
+                "sp_compress_reconstruct_graph_with_timings_ffi failed");
         }
     }
 
@@ -369,6 +407,22 @@ private:
 };
 
 
+// scratch space kept by the caller. Reuse it across blocks to skip an allocation per tree
+struct TwinPoleValidationScratch {
+    std::vector<uint8_t> parentState;
+    std::vector<uint32_t> parentPath;
+    std::vector<uint8_t> seen;
+
+    void reset(uint32_t treeNodes) {
+        parentState.assign(treeNodes, 0);
+        parentPath.clear();
+        if (parentPath.capacity() < treeNodes) {
+            parentPath.reserve(treeNodes);
+        }
+        seen.assign(treeNodes, 0);
+    }
+};
+
 class SpqrTreeFlatView {
 public:
     SpqrTreeFlatView()
@@ -448,6 +502,302 @@ public:
     SpqrTreeFlatView(const SpqrTreeFlatView&) = delete;
     SpqrTreeFlatView& operator=(const SpqrTreeFlatView&) = delete;
     SpqrTreeFlatView& operator=(SpqrTreeFlatView&&) = delete;
+    // in a live tree, twin_edge_idx is local to the twin's skeleton, not global
+    enum class TwinEdgeIndexSpace : uint8_t {
+        LocalToTwinSkeleton = 1
+    };
+
+    struct TreeEdgeTwinPoles {
+        static constexpr TwinEdgeIndexSpace twin_edge_index_space =
+            TwinEdgeIndexSpace::LocalToTwinSkeleton;
+
+        uint32_t child_tree_node;
+        uint32_t parent_tree_node;
+        uint32_t child_local_edge_index;
+        uint32_t parent_local_edge_index;
+        uint32_t first_pole;
+        uint32_t second_pole;
+    };
+
+    // One edge record, used both for a tree built in memory and for a saved tree read back
+    struct TwinPoleEdge {
+        uint32_t source;
+        uint32_t target;
+        uint32_t real_edge;
+        uint32_t virtual_id;
+        uint32_t twin_tree_node;
+        uint32_t twin_edge_index;
+    };
+
+    struct TwinPoleTraversalCertificate {
+        uint64_t real_incidences = 0;
+        uint64_t virtual_incidences = 0;
+        uint64_t reciprocal_pairs = 0;
+        uint64_t emitted_pairs = 0;
+    };
+
+    template<class Callback>
+    uint32_t forEachTreeEdgeTwinPoles(
+        TwinPoleValidationScratch& scratch, Callback&& callback) const {
+        if (numSkeletonEdges != 0 && skeletonEdges == nullptr) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole view is missing required payload columns");
+        }
+        const TwinPoleTraversalCertificate certificate =
+            forEachTreeEdgeTwinPolesFromAccessor(
+                scratch,
+                [&](uint32_t index) {
+                    const SkeletonEdge& edge = skeletonEdges[index];
+                    return TwinPoleEdge{
+                        edge.src, edge.dst, edge.real_edge, edge.virtual_id,
+                        edge.twin_tree_node, edge.twin_edge_idx};
+                },
+                [](const TreeEdgeTwinPoles&) {},
+                callback);
+        return static_cast<uint32_t>(certificate.emitted_pairs);
+    }
+
+    template<class Callback>
+    uint32_t forEachTreeEdgeTwinPoles(Callback&& callback) const {
+        TwinPoleValidationScratch scratch;
+        return forEachTreeEdgeTwinPoles(scratch, callback);
+    }
+
+    // Three passes. Check twins, check pairs, then output. A late failure outputs nothing
+    template<class EdgeAt, class Validate, class Callback>
+    TwinPoleTraversalCertificate forEachTreeEdgeTwinPolesFromAccessor(
+        TwinPoleValidationScratch& scratch, EdgeAt&& edgeAt,
+        Validate&& validate, Callback&& callback) const {
+        TwinPoleTraversalCertificate certificate;
+        if (numNodes == 0) {
+            if (numSkeletonEdges != 0 || numNodeMapping != 0) {
+                throw std::runtime_error(
+                    "empty SPQR flat view has non-empty skeleton storage");
+            }
+            scratch.reset(0);
+            return certificate;
+        }
+        if (root >= numNodes || nodeParents == nullptr ||
+            skeletonOffsets == nullptr || skeletonNumNodes == nullptr ||
+            nodeMappingOffsets == nullptr) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole view is missing required tree columns");
+        }
+        if (numNodeMapping != 0 && nodeMapping == nullptr) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole view is missing required payload columns");
+        }
+        if (skeletonOffsets[0] != 0 || nodeMappingOffsets[0] != 0) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole offsets do not start at zero");
+        }
+
+        for (uint32_t treeNode = 0; treeNode < numNodes; ++treeNode) {
+            const uint32_t skeletonBegin = skeletonOffsets[treeNode];
+            const uint32_t skeletonEnd = skeletonOffsets[treeNode + 1];
+            const uint32_t mappingBegin = nodeMappingOffsets[treeNode];
+            const uint32_t mappingEnd = nodeMappingOffsets[treeNode + 1];
+            if (skeletonEnd < skeletonBegin ||
+                skeletonEnd > numSkeletonEdges ||
+                mappingEnd < mappingBegin || mappingEnd > numNodeMapping) {
+                throw std::runtime_error(
+                    "SPQR flat twin-pole offsets are not monotone and bounded");
+            }
+            if (mappingEnd - mappingBegin != skeletonNumNodes[treeNode]) {
+                throw std::runtime_error(
+                    "SPQR flat twin-pole node mapping has the wrong local size");
+            }
+        }
+        if (skeletonOffsets[numNodes] != numSkeletonEdges ||
+            nodeMappingOffsets[numNodes] != numNodeMapping) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole offsets do not cover their payloads");
+        }
+
+        const uint32_t rootParent = nodeParents[root];
+        if (rootParent != INVALID_TREE_NODE && rootParent != root) {
+            throw std::runtime_error(
+                "SPQR flat twin-pole root has a non-root parent");
+        }
+        for (uint32_t treeNode = 0; treeNode < numNodes; ++treeNode) {
+            if (treeNode == root) continue;
+            const uint32_t parent = nodeParents[treeNode];
+            if (parent >= numNodes || parent == treeNode) {
+                throw std::runtime_error(
+                    "SPQR flat twin-pole tree has an invalid parent");
+            }
+        }
+
+        scratch.reset(numNodes);
+        scratch.parentState[root] = 2;
+        for (uint32_t start = 0; start < numNodes; ++start) {
+            if (scratch.parentState[start] == 2) continue;
+            scratch.parentPath.clear();
+            uint32_t current = start;
+            while (current != root && scratch.parentState[current] == 0) {
+                scratch.parentState[current] = 1;
+                scratch.parentPath.push_back(current);
+                current = nodeParents[current];
+            }
+            if (current != root && scratch.parentState[current] == 1) {
+                throw std::runtime_error(
+                    "SPQR flat twin-pole parent relation contains a cycle");
+            }
+            if (current != root && scratch.parentState[current] != 2) {
+                throw std::runtime_error(
+                    "SPQR flat twin-pole parent relation is disconnected");
+            }
+            for (uint32_t treeNode : scratch.parentPath) {
+                scratch.parentState[treeNode] = 2;
+            }
+        }
+
+        // first pass, check edge data and parent/child links both ways, no callback yet
+        for (uint32_t treeNode = 0; treeNode < numNodes; ++treeNode) {
+            const uint32_t skeletonBegin = skeletonOffsets[treeNode];
+            const uint32_t skeletonEnd = skeletonOffsets[treeNode + 1];
+            const uint32_t mappingBegin = nodeMappingOffsets[treeNode];
+            const uint32_t localNodes = skeletonNumNodes[treeNode];
+            for (uint32_t absoluteEdge = skeletonBegin;
+                 absoluteEdge < skeletonEnd; ++absoluteEdge) {
+                const TwinPoleEdge skeletonEdge = edgeAt(absoluteEdge);
+                if (skeletonEdge.source >= localNodes ||
+                    skeletonEdge.target >= localNodes) {
+                    throw std::runtime_error(
+                        "SPQR flat view has an invalid skeleton edge");
+                }
+                if (skeletonEdge.real_edge != INVALID_EDGE) {
+                    if (skeletonEdge.twin_tree_node != INVALID_TREE_NODE ||
+                        skeletonEdge.twin_edge_index != INVALID_EDGE) {
+                        throw std::runtime_error(
+                            "SPQR flat real edge has virtual twin coordinates");
+                    }
+                    ++certificate.real_incidences;
+                    continue;
+                }
+                ++certificate.virtual_incidences;
+                if (skeletonEdge.twin_tree_node >= numNodes ||
+                    skeletonEdge.twin_tree_node == treeNode) {
+                    throw std::runtime_error(
+                        "SPQR flat view has an invalid virtual edge");
+                }
+
+                const uint32_t twinNode = skeletonEdge.twin_tree_node;
+                const uint32_t twinBegin = skeletonOffsets[twinNode];
+                const uint32_t twinEnd = skeletonOffsets[twinNode + 1];
+                const uint32_t twinCount = twinEnd - twinBegin;
+                if (skeletonEdge.twin_edge_index >= twinCount) {
+                    throw std::runtime_error(
+                        "SPQR flat virtual edge has an out-of-range local twin index");
+                }
+                const uint32_t twinAbsolute =
+                    twinBegin + skeletonEdge.twin_edge_index;
+                const TwinPoleEdge twin = edgeAt(twinAbsolute);
+                const uint32_t localEdge = absoluteEdge - skeletonBegin;
+                if (twin.real_edge != INVALID_EDGE ||
+                    twin.twin_tree_node != treeNode ||
+                    twin.twin_edge_index != localEdge) {
+                    throw std::runtime_error(
+                        "SPQR flat virtual twin relation is not reciprocal");
+                }
+
+                const uint32_t twinLocalNodes = skeletonNumNodes[twinNode];
+                if (twin.source >= twinLocalNodes ||
+                    twin.target >= twinLocalNodes) {
+                    throw std::runtime_error(
+                        "SPQR flat virtual twin has invalid local poles");
+                }
+                const uint32_t first =
+                    nodeMapping[mappingBegin + skeletonEdge.source];
+                const uint32_t second =
+                    nodeMapping[mappingBegin + skeletonEdge.target];
+                const uint32_t twinMappingBegin =
+                    nodeMappingOffsets[twinNode];
+                const uint32_t twinFirst =
+                    nodeMapping[twinMappingBegin + twin.source];
+                const uint32_t twinSecond =
+                    nodeMapping[twinMappingBegin + twin.target];
+                if (!((first == twinFirst && second == twinSecond) ||
+                      (first == twinSecond && second == twinFirst))) {
+                    throw std::runtime_error(
+                        "SPQR flat virtual twins disagree on mapped poles");
+                }
+
+                const bool currentIsChild =
+                    nodeParents[treeNode] == twinNode;
+                const bool twinIsChild =
+                    nodeParents[twinNode] == treeNode;
+                if (currentIsChild == twinIsChild) {
+                    throw std::runtime_error(
+                        "SPQR flat virtual twin does not represent one tree edge");
+                }
+                if (!currentIsChild) continue;
+                if (scratch.seen[treeNode] != 0) {
+                    throw std::runtime_error(
+                        "SPQR flat tree edge has more than one virtual twin pair");
+                }
+                scratch.seen[treeNode] = 1;
+                ++certificate.reciprocal_pairs;
+            }
+        }
+
+        const uint64_t expectedPairs =
+            static_cast<uint64_t>(numNodes) - 1u;
+        if (certificate.reciprocal_pairs != expectedPairs) {
+            throw std::runtime_error(
+                "SPQR flat tree does not have one virtual twin pair per edge");
+        }
+        for (uint32_t treeNode = 0; treeNode < numNodes; ++treeNode) {
+            if (treeNode != root && scratch.seen[treeNode] == 0) {
+                throw std::runtime_error(
+                    "SPQR flat tree edge is missing its virtual twin pair");
+            }
+        }
+        if (certificate.virtual_incidences != expectedPairs * 2u) {
+            throw std::runtime_error(
+                "SPQR flat tree has extra virtual incidences");
+        }
+
+        const auto forEachChildPair = [&](auto&& visitor) {
+            for (uint32_t treeNode = 0; treeNode < numNodes; ++treeNode) {
+                const uint32_t skeletonBegin = skeletonOffsets[treeNode];
+                const uint32_t skeletonEnd = skeletonOffsets[treeNode + 1];
+                const uint32_t mappingBegin = nodeMappingOffsets[treeNode];
+                for (uint32_t absoluteEdge = skeletonBegin;
+                     absoluteEdge < skeletonEnd; ++absoluteEdge) {
+                    const TwinPoleEdge edge = edgeAt(absoluteEdge);
+                    if (edge.real_edge != INVALID_EDGE ||
+                        nodeParents[treeNode] != edge.twin_tree_node) {
+                        continue;
+                    }
+                    const uint32_t twinNode = edge.twin_tree_node;
+                    visitor(TreeEdgeTwinPoles{
+                        treeNode, twinNode,
+                        absoluteEdge - skeletonBegin, edge.twin_edge_index,
+                        nodeMapping[mappingBegin + edge.source],
+                        nodeMapping[mappingBegin + edge.target]});
+                }
+            }
+        };
+
+        // all checks finish before any pair is emitted
+        forEachChildPair([&](const TreeEdgeTwinPoles& pair) {
+            validate(pair);
+        });
+        forEachChildPair([&](const TreeEdgeTwinPoles& pair) {
+            callback(pair);
+            ++certificate.emitted_pairs;
+        });
+        return certificate;
+    }
+
+    template<class EdgeAt, class Validate, class Callback>
+    TwinPoleTraversalCertificate forEachTreeEdgeTwinPolesFromAccessor(
+        EdgeAt&& edgeAt, Validate&& validate, Callback&& callback) const {
+        TwinPoleValidationScratch scratch;
+        return forEachTreeEdgeTwinPolesFromAccessor(
+            scratch, edgeAt, validate, callback);
+    }
     
     uint32_t numNodes;
     uint32_t root;

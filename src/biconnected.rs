@@ -238,6 +238,28 @@ impl<'a> BCTreeBuilder<'a> {
                 self.num_components += 1;
             }
         }
+        self.append_self_loop_blocks();
+    }
+
+    fn append_self_loop_blocks(&mut self) {
+        for id in 0..self.graph.num_edges() {
+            let edge_id = EdgeId(id as u32);
+            let edge = self.graph.edge(edge_id);
+            if edge.src != edge.dst {
+                continue;
+            }
+
+            let node_start = self.block_nodes_flat.len() as u32;
+            let edge_start = self.block_edges_flat.len() as u32;
+            self.block_nodes_flat.push(edge.src);
+            self.block_edges_flat.push(edge_id);
+            self.blocks.push(Block {
+                node_start,
+                node_count: 1,
+                edge_start,
+                edge_count: 1,
+            });
+        }
     }
 
     fn dfs_iterative(&mut self, root: u32) {
@@ -427,6 +449,61 @@ mod tests {
         let bc = BCTree::build(&g);
         assert_eq!(bc.num_blocks(), 1);
         assert!(bc.is_biconnected());
+    }
+
+    #[test]
+    fn test_loop_only_edges_form_stable_singleton_blocks() {
+        let g = make_graph(2, &[(1, 1), (0, 0), (1, 1)]);
+        let bc = BCTree::build(&g);
+
+        assert_eq!(bc.num_components, 2);
+        assert_eq!(bc.num_blocks(), 3);
+        assert_eq!(bc.num_cut_vertices(), 0);
+        for (block, (edge, node)) in [(0u32, 1u32), (1, 0), (2, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(bc.block_edges(block), &[EdgeId(edge)]);
+            assert_eq!(bc.block_nodes(block), &[NodeId(node)]);
+            assert_eq!(bc.block(block).edge_count, 1);
+            assert_eq!(bc.block(block).node_count, 1);
+        }
+    }
+
+    #[test]
+    fn test_loops_preserve_path_blocks_and_cuts() {
+        let baseline = make_graph(3, &[(0, 1), (1, 2)]);
+        let baseline_bc = BCTree::build(&baseline);
+        let with_loops = make_graph(
+            3,
+            &[(0, 1), (1, 2), (2, 2), (0, 0), (1, 1)],
+        );
+        let bc = BCTree::build(&with_loops);
+
+        assert_eq!(bc.num_components, baseline_bc.num_components);
+        assert_eq!(bc.cut_vertices(), baseline_bc.cut_vertices());
+        assert_eq!(bc.num_blocks(), baseline_bc.num_blocks() + 3);
+        for block in 0..baseline_bc.num_blocks() {
+            assert_eq!(bc.block_nodes(block), baseline_bc.block_nodes(block));
+            assert_eq!(bc.block_edges(block), baseline_bc.block_edges(block));
+        }
+
+        for (offset, (edge, node)) in [(2u32, 2u32), (3, 0), (4, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let block = baseline_bc.num_blocks() + offset;
+            assert_eq!(bc.block_edges(block), &[EdgeId(edge)]);
+            assert_eq!(bc.block_nodes(block), &[NodeId(node)]);
+        }
+
+        let mut owned_edges = bc
+            .iter_blocks()
+            .flat_map(|(block, _)| bc.block_edges(block).iter().map(|edge| edge.0))
+            .collect::<Vec<_>>();
+        owned_edges.sort_unstable();
+        assert_eq!(owned_edges, vec![0, 1, 2, 3, 4]);
+        assert_eq!(bc.cut_vertices(), &[NodeId(1)]);
     }
 
     #[test]

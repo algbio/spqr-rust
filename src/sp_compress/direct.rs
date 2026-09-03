@@ -22,6 +22,12 @@ fn bucket_sort_core_edges_by_pair(edges: &mut [CoreEdge]) {
 }
 
 enum IncidentMap {
+    Inline {
+        inc0: [u32; 16],
+        inc1: [u32; 16],
+        touched: [u32; 16],
+        touched_len: usize,
+    },
     Dense {
         inc0: Vec<u32>,
         inc1: Vec<u32>,
@@ -35,12 +41,21 @@ impl IncidentMap {
         const MIN_DENSE_NODES: usize = 4096;
         const MAX_DENSE_EDGE_OVERHEAD: usize = 3;
 
+        if n_nodes <= 16 {
+            return Self::Inline {
+                inc0: [u32::MAX; 16],
+                inc1: [u32::MAX; 16],
+                touched: [u32::MAX; 16],
+                touched_len: 0,
+            };
+        }
+
         let dense_limit = n_edges.saturating_mul(MAX_DENSE_EDGE_OVERHEAD);
         if n_nodes <= MIN_DENSE_NODES || n_nodes <= dense_limit {
             return Self::Dense {
                 inc0: vec![u32::MAX; n_nodes],
                 inc1: vec![u32::MAX; n_nodes],
-                touched: Vec::new(),
+                touched: Vec::with_capacity(n_nodes.min(n_edges)),
             };
         }
 
@@ -50,6 +65,25 @@ impl IncidentMap {
     #[inline]
     fn add(&mut self, v: u32, edge: u32) -> Option<()> {
         match self {
+            Self::Inline {
+                inc0,
+                inc1,
+                touched,
+                touched_len,
+            } => {
+                let idx = v as usize;
+                if inc0[idx] == u32::MAX {
+                    inc0[idx] = edge;
+                    touched[*touched_len] = v;
+                    *touched_len += 1;
+                    Some(())
+                } else if inc1[idx] == u32::MAX {
+                    inc1[idx] = edge;
+                    Some(())
+                } else {
+                    None
+                }
+            }
             Self::Dense {
                 inc0,
                 inc1,
@@ -74,6 +108,9 @@ impl IncidentMap {
     #[inline]
     fn other(&self, v: u32, edge: u32) -> Option<u32> {
         match self {
+            Self::Inline { inc0, inc1, .. } => {
+                other_contractible_edge_dense(v as usize, edge, inc0, inc1)
+            }
             Self::Dense { inc0, inc1, .. } => {
                 other_contractible_edge_dense(v as usize, edge, inc0, inc1)
             }
@@ -83,6 +120,14 @@ impl IncidentMap {
 
     fn all_touched_have_two_incidents(&self) -> bool {
         match self {
+            Self::Inline {
+                inc0,
+                inc1,
+                touched,
+                touched_len,
+            } => touched[..*touched_len]
+                .iter()
+                .all(|&v| inc0[v as usize] != u32::MAX && inc1[v as usize] != u32::MAX),
             Self::Dense {
                 inc0,
                 inc1,
@@ -91,6 +136,92 @@ impl IncidentMap {
                 .iter()
                 .all(|&v| inc0[v as usize] != u32::MAX && inc1[v as usize] != u32::MAX),
             Self::Sparse(map) => map.all_touched_have_two_incidents(),
+        }
+    }
+
+    fn touched_count(&self) -> usize {
+        match self {
+            Self::Inline { touched_len, .. } => *touched_len,
+            Self::Dense { touched, .. } => touched.len(),
+            Self::Sparse(map) => map.touched.len(),
+        }
+    }
+}
+
+struct TinyVec<T: Copy + Default, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    heap: Option<Vec<T>>,
+}
+
+impl<T: Copy + Default, const N: usize> TinyVec<T, N> {
+    fn new() -> Self {
+        Self {
+            inline: [T::default(); N],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(heap) = &mut self.heap {
+            heap.clear();
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        if let Some(heap) = &mut self.heap {
+            heap.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            let mut heap = Vec::with_capacity(N.saturating_mul(2).saturating_add(1));
+            heap.extend_from_slice(&self.inline);
+            heap.push(value);
+            self.heap = Some(heap);
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match &mut self.heap {
+            Some(heap) => heap.as_mut_slice(),
+            None => &mut self.inline[..self.len],
+        }
+    }
+}
+
+enum EdgeMarks {
+    Inline(u64),
+    Heap(Vec<u64>),
+}
+
+impl EdgeMarks {
+    fn new(n_edges: usize) -> Self {
+        if n_edges <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![0; n_edges.div_ceil(64)])
+        }
+    }
+
+    #[inline]
+    fn contains(&self, edge: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << edge)) != 0,
+            Self::Heap(words) => edge_marked(edge, words),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, edge: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << edge,
+            Self::Heap(words) => mark_edge(edge, words),
         }
     }
 }
@@ -229,6 +360,28 @@ trait DirectEdges {
     fn original_edge_id(&self, i: usize) -> EdgeId;
 }
 
+struct GraphEdges<'a> {
+    graph: &'a crate::Graph,
+}
+
+impl DirectEdges for GraphEdges<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.graph.num_edges()
+    }
+
+    #[inline]
+    fn endpoint(&self, i: usize) -> (u32, u32) {
+        let edge = self.graph.edge(EdgeId(i as u32));
+        (edge.src.0, edge.dst.0)
+    }
+
+    #[inline]
+    fn original_edge_id(&self, i: usize) -> EdgeId {
+        EdgeId(i as u32)
+    }
+}
+
 struct IndexedEdges<'a> {
     src: &'a [u32],
     dst: &'a [u32],
@@ -260,13 +413,114 @@ pub(crate) fn try_compress_degree2_direct_indexed(
     if src.len() != dst.len() {
         return None;
     }
-    try_compress_degree2_direct_impl(n_nodes, IndexedEdges { src, dst }, contractible)
+    let profile = std::env::var_os("BF_PROFILE_SP_COMPRESS").is_some() && src.len() > 1_000_000;
+    let profile_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    if profile {
+        eprintln!("[spcompress-profile] indexed_start nodes={} edges={}", n_nodes, src.len());
+    }
+    let n = n_nodes as usize;
+    if contractible.len() < n {
+        return None;
+    }
+    let mut degree = vec![0u32; n];
+    for i in 0..src.len() {
+        let u = src[i] as usize;
+        let v = dst[i] as usize;
+        if u >= n || v >= n {
+            return None;
+        }
+        if u == v {
+            if contractible[u] != 0 {
+                return None;
+            }
+            degree[u] = degree[u].saturating_add(2);
+        } else {
+            degree[u] = degree[u].saturating_add(1);
+            degree[v] = degree[v].saturating_add(1);
+        }
+    }
+    if profile {
+        if let Some(t) = profile_t0 {
+            eprintln!("[spcompress-profile] degree_pass_ms={:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let verify_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    let mut has_unmarked_incident_vertex = false;
+    let mut marked_count = 0usize;
+    for v in 0..n {
+        let marked = contractible[v] != 0;
+        if marked {
+            marked_count += 1;
+        }
+        if (degree[v] == 2) != marked {
+            return None;
+        }
+        has_unmarked_incident_vertex |= degree[v] != 0 && !marked;
+    }
+    if profile {
+        if let Some(t) = verify_t0 {
+            eprintln!("[spcompress-profile] verify_mask_ms={:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    if !src.is_empty() && !has_unmarked_incident_vertex {
+        return None;
+    }
+    if marked_count == 0 {
+        return compress_no_contractible_direct_impl(n_nodes, IndexedEdges { src, dst });
+    }
+    // only contract vertices of degree two at the start, because doing more changes the snarls
+    try_compress_degree2_direct_impl(n_nodes, IndexedEdges { src, dst }, contractible, false)
+}
+
+/// Fast path for the Rust graph the C++ side already holds, so there is no second edge vector per block.
+pub(crate) fn try_compress_degree2_direct_graph(
+    graph: &crate::Graph,
+    contractible: &[u8],
+) -> Option<CompressionResult> {
+    let n_nodes = u32::try_from(graph.num_nodes()).ok()?;
+    if contractible.len() < graph.num_nodes() {
+        return None;
+    }
+    // Only correct when compression is on (degree two nodes marked at the start).
+    // Other masks return None
+    let mut has_unmarked_incident_vertex = false;
+    for (v, &marked) in contractible[..graph.num_nodes()].iter().enumerate() {
+        let degree = graph.degree(NodeId(v as u32));
+        if (degree == 2) != (marked != 0) {
+            return None;
+        }
+        has_unmarked_incident_vertex |= degree != 0 && marked == 0;
+    }
+    // all marked means the block is one cycle, which the path builder can't handle, so give up early
+    if graph.num_edges() != 0 && !has_unmarked_incident_vertex {
+        return None;
+    }
+    compress_degree2_direct_graph_exact(graph, n_nodes, contractible)
+}
+
+fn compress_degree2_direct_graph_exact(
+    graph: &crate::Graph,
+    n_nodes: u32,
+    contractible: &[u8],
+) -> Option<CompressionResult> {
+    let mut result = try_compress_degree2_direct_impl(
+        n_nodes,
+        GraphEdges { graph },
+        contractible,
+        true,
+    )?;
+
+    // count one parallel reduction per merged bucket, not per removed edge
+    result.tree.stats.parallel_reductions = result.tree.stats.macro_parallel;
+
+    Some(result)
 }
 
 fn try_compress_degree2_direct_impl<E: DirectEdges>(
     n_nodes: u32,
     input_edges: E,
     contractible: &[u8],
+    contract_residual_degree2: bool,
 ) -> Option<CompressionResult> {
     let n = n_nodes as usize;
     if contractible.len() < n {
@@ -280,6 +534,8 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
     tree.stats.input_nodes = n_nodes;
     tree.stats.input_edges = input_edges.len() as u32;
 
+    let profile = std::env::var_os("BF_PROFILE_SP_COMPRESS").is_some() && input_edges.len() > 1_000_000;
+    let incidents_t0 = if profile { Some(std::time::Instant::now()) } else { None };
     let mut incidents = IncidentMap::new(n, input_edges.len());
     for i in 0..input_edges.len() {
         let (u_raw, v_raw) = input_edges.endpoint(i);
@@ -301,21 +557,40 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
             }
         }
     }
+    if profile {
+        if let Some(t) = incidents_t0 {
+            eprintln!("[spcompress-profile] incidents_build_ms={:.3} touched={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      incidents.touched_count());
+        }
+    }
+    let incidents_verify_t0 = if profile { Some(std::time::Instant::now()) } else { None };
     if !incidents.all_touched_have_two_incidents() {
         return None;
     }
-    let mut visited_edges = vec![0u64; input_edges.len().div_ceil(64)];
+    if profile {
+        if let Some(t) = incidents_verify_t0 {
+            eprintln!("[spcompress-profile] incidents_verify_ms={:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    let path_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    let mut visited_edges = EdgeMarks::new(input_edges.len());
     let mut visited_count = 0usize;
-    let mut core_items: Vec<CoreItem> = Vec::new();
-    let mut path_children: Vec<ChildRef> = Vec::with_capacity(64);
+    let core_item_capacity = input_edges
+        .len()
+        .saturating_sub(incidents.touched_count())
+        .max(1);
+    let mut core_items: Vec<CoreItem> = Vec::with_capacity(core_item_capacity);
+    let mut path_children: TinyVec<ChildRef, 16> = TinyVec::new();
 
     for edge_idx in 0..input_edges.len() {
-        if edge_marked(edge_idx, &visited_edges) {
+        if visited_edges.contains(edge_idx) {
             continue;
         }
         let (u, v) = input_edges.endpoint(edge_idx);
         if u == v {
-            mark_edge(edge_idx, &mut visited_edges);
+            visited_edges.insert(edge_idx);
             visited_count += 1;
             let original_edge_id = input_edges.original_edge_id(edge_idx);
             core_items.push(CoreItem {
@@ -340,10 +615,10 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
         path_children.clear();
         loop {
             let ei = next_edge as usize;
-            if edge_marked(ei, &visited_edges) {
+            if visited_edges.contains(ei) {
                 return None;
             }
-            mark_edge(ei, &mut visited_edges);
+            visited_edges.insert(ei);
             visited_count += 1;
             path_children.push(make_child_edge(input_edges.original_edge_id(ei)));
 
@@ -358,7 +633,7 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
 
             if contractible[next as usize] == 0 {
                 let (child, first_edge, child_sort_kind) =
-                    make_path_child(&mut tree, start, next, &mut path_children);
+                    make_path_child(&mut tree, start, next, path_children.as_mut_slice());
                 let (a, b) = ordered_pair(start, next);
                 core_items.push(CoreItem {
                     u: a,
@@ -379,8 +654,23 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
     if visited_count != input_edges.len() {
         return None;
     }
-    bucket_sort_core_items_by_pair(&mut core_items);
+    if profile {
+        if let Some(t) = path_t0 {
+            eprintln!("[spcompress-profile] path_walk_ms={:.3} core_items={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      core_items.len());
+        }
+    }
+    let sort_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    let core_items = core_items.as_mut_slice();
+    bucket_sort_core_items_by_pair(core_items);
+    if profile {
+        if let Some(t) = sort_t0 {
+            eprintln!("[spcompress-profile] core_sort_ms={:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 
+    let group_t0 = if profile { Some(std::time::Instant::now()) } else { None };
     let mut grouped: Vec<CoreEdge> = Vec::with_capacity(core_items.len());
     let mut i = 0;
     while i < core_items.len() {
@@ -409,27 +699,192 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
         }
         i = j;
     }
-    grouped = fbrq_contract_residual_degree2(&mut tree, grouped, n, false);
+    if profile {
+        if let Some(t) = group_t0 {
+            eprintln!("[spcompress-profile] group_parallel_ms={:.3} grouped={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      grouped.len());
+        }
+    }
+    // Marked chains are done above. A rescan would wrongly contract vertices that became degree two later
+    // The extra pass below is only for the indexed API
+    if contract_residual_degree2 {
+        grouped = fbrq_contract_residual_degree2(&mut tree, grouped, n, false);
+    }
 
-    let mut core_node_bits = vec![0u64; n.div_ceil(64)];
-    for edge in &grouped {
-        let u_idx = edge.u as usize;
-        core_node_bits[u_idx >> 6] |= 1u64 << (u_idx & 63);
-        if edge.u != edge.v {
+    let core_nodes_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    tree.core_nodes
+        .reserve(grouped.len().saturating_mul(2).min(n));
+    if n <= 64 {
+        let mut word = 0u64;
+        for edge in &grouped {
+            word |= 1u64 << edge.u;
+            word |= 1u64 << edge.v;
+        }
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            tree.core_nodes.push(NodeId(bit as u32));
+            word &= word - 1;
+        }
+    } else {
+        let mut core_node_bits = vec![0u64; n.div_ceil(64)];
+        for edge in &grouped {
+            let u_idx = edge.u as usize;
+            core_node_bits[u_idx >> 6] |= 1u64 << (u_idx & 63);
             let v_idx = edge.v as usize;
             core_node_bits[v_idx >> 6] |= 1u64 << (v_idx & 63);
         }
+        for (word_idx, mut word) in core_node_bits.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let node = word_idx * 64 + bit;
+                if node < n {
+                    tree.core_nodes.push(NodeId(node as u32));
+                }
+                word &= word - 1;
+            }
+        }
     }
-    tree.core_nodes
-        .reserve(grouped.len().saturating_mul(2).min(n));
-    for (word_idx, mut word) in core_node_bits.into_iter().enumerate() {
+    if profile {
+        if let Some(t) = core_nodes_t0 {
+            eprintln!("[spcompress-profile] core_nodes_ms={:.3} core_nodes={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      tree.core_nodes.len());
+        }
+    }
+    tree.core_edges = grouped;
+    tree.stats.iterations = 1;
+    tree.stats.fully_sp_reducible =
+        if tree.core_edges.len() == 1 && tree.core_edges[0].u != tree.core_edges[0].v {
+            1
+        } else {
+            0
+        };
+    tree.update_stats();
+
+    Some(CompressionResult {
+        tree,
+        success: true,
+        error_message: None,
+    })
+}
+
+
+fn compress_no_contractible_direct_impl<E: DirectEdges>(
+    n_nodes: u32,
+    input_edges: E,
+) -> Option<CompressionResult> {
+    let n = n_nodes as usize;
+    if input_edges.len() > u32::MAX as usize {
+        return None;
+    }
+
+    let mut tree = SpTree::default();
+    tree.stats.input_nodes = n_nodes;
+    tree.stats.input_edges = input_edges.len() as u32;
+
+    let profile = std::env::var_os("BF_PROFILE_SP_COMPRESS").is_some() && input_edges.len() > 1_000_000;
+    let build_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+
+    let mut core_items: Vec<CoreItem> = Vec::with_capacity(input_edges.len().max(1));
+    for edge_idx in 0..input_edges.len() {
+        let (u_raw, v_raw) = input_edges.endpoint(edge_idx);
+        if (u_raw as usize) >= n || (v_raw as usize) >= n {
+            return None;
+        }
+        let original_edge_id = input_edges.original_edge_id(edge_idx);
+        let (u, v) = ordered_pair(u_raw, v_raw);
+        core_items.push(CoreItem {
+            u,
+            v,
+            child: make_child_edge(original_edge_id),
+            first_edge: original_edge_id.0,
+            child_sort_kind: 0,
+        });
+    }
+    if profile {
+        if let Some(t) = build_t0 {
+            eprintln!("[spcompress-profile] no_contractible_build_items_ms={:.3} core_items={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      core_items.len());
+        }
+    }
+
+    let sort_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    bucket_sort_core_items_by_pair(core_items.as_mut_slice());
+    if profile {
+        if let Some(t) = sort_t0 {
+            eprintln!("[spcompress-profile] no_contractible_sort_ms={:.3}",
+                      t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    let group_t0 = if profile { Some(std::time::Instant::now()) } else { None };
+    let mut grouped: Vec<CoreEdge> = Vec::with_capacity(core_items.len());
+    let mut i = 0;
+    while i < core_items.len() {
+        let u = core_items[i].u;
+        let v = core_items[i].v;
+        let mut j = i + 1;
+        while j < core_items.len() && core_items[j].u == u && core_items[j].v == v {
+            j += 1;
+        }
+        if j - i >= 2 {
+            core_items[i..j]
+                .sort_unstable_by_key(|item| (item.child_sort_kind, item.first_edge, item.child));
+        }
+        if u != v && j - i >= 2 {
+            let child = push_parallel_macro(&mut tree, u, v, &core_items[i..j]);
+            grouped.push(CoreEdge { u, v, child });
+            tree.stats.parallel_reductions += (j - i - 1) as u32;
+        } else {
+            for item in &core_items[i..j] {
+                grouped.push(CoreEdge {
+                    u: item.u,
+                    v: item.v,
+                    child: item.child,
+                });
+            }
+        }
+        i = j;
+    }
+    if profile {
+        if let Some(t) = group_t0 {
+            eprintln!("[spcompress-profile] no_contractible_group_ms={:.3} grouped={}",
+                      t.elapsed().as_secs_f64() * 1000.0,
+                      grouped.len());
+        }
+    }
+
+    tree.core_nodes.reserve(grouped.len().saturating_mul(2).min(n));
+    if n <= 64 {
+        let mut word = 0u64;
+        for edge in &grouped {
+            word |= 1u64 << edge.u;
+            word |= 1u64 << edge.v;
+        }
         while word != 0 {
             let bit = word.trailing_zeros() as usize;
-            let node = word_idx * 64 + bit;
-            if node < n {
-                tree.core_nodes.push(NodeId(node as u32));
-            }
+            tree.core_nodes.push(NodeId(bit as u32));
             word &= word - 1;
+        }
+    } else {
+        let mut core_node_bits = vec![0u64; n.div_ceil(64)];
+        for edge in &grouped {
+            let u_idx = edge.u as usize;
+            core_node_bits[u_idx >> 6] |= 1u64 << (u_idx & 63);
+            let v_idx = edge.v as usize;
+            core_node_bits[v_idx >> 6] |= 1u64 << (v_idx & 63);
+        }
+        for (word_idx, mut word) in core_node_bits.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let node = word_idx * 64 + bit;
+                if node < n {
+                    tree.core_nodes.push(NodeId(node as u32));
+                }
+                word &= word - 1;
+            }
         }
     }
     tree.core_edges = grouped;
@@ -731,9 +1186,34 @@ fn push_parallel_macro(
 mod tests {
     use super::*;
     use crate::sp_compress::types::{child_as_macro, child_is_macro};
+    use crate::sp_compress::{compress_borrowed, CompressionStats, InputEdge};
 
     fn indexed_edges(edges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
         edges.iter().copied().unzip()
+    }
+
+    #[test]
+    fn tiny_storage_inline_and_spill_match_heap_semantics() {
+        let mut incidents = IncidentMap::new(5, 8);
+        assert!(matches!(&incidents, IncidentMap::Inline { .. }));
+        incidents.add(2, 3).unwrap();
+        incidents.add(2, 7).unwrap();
+        assert_eq!(incidents.other(2, 3), Some(7));
+        assert!(incidents.all_touched_have_two_incidents());
+
+        let mut marks = EdgeMarks::new(64);
+        marks.insert(0);
+        marks.insert(63);
+        assert!(marks.contains(0) && marks.contains(63) && !marks.contains(1));
+        let mut heap_marks = EdgeMarks::new(65);
+        heap_marks.insert(64);
+        assert!(heap_marks.contains(64) && !heap_marks.contains(63));
+
+        let mut values: TinyVec<u32, 4> = TinyVec::new();
+        for value in 0..7 {
+            values.push(value);
+        }
+        assert_eq!(values.as_mut_slice(), &[0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -761,6 +1241,68 @@ mod tests {
         let contractible = [0u8, 1];
 
         assert!(try_compress_degree2_direct_indexed(2, &src, &dst, &contractible).is_none());
+    }
+
+    #[test]
+    fn graph_exact_mask_does_not_contract_newly_degree_two_vertex() {
+        // grouping (0,1) makes vertex 0 degree two, but it was not at the start, so keep it
+        let endpoints = [
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (2, 3),
+            (2, 4),
+            (3, 4),
+            (0, 1),
+            (0, 1),
+            (0, 2),
+        ];
+        let mut graph = crate::Graph::with_capacity(5, endpoints.len());
+        graph.add_nodes_fast(5);
+        let mut edges = Vec::with_capacity(endpoints.len());
+        for (i, &(u, v)) in endpoints.iter().enumerate() {
+            graph.add_edge(NodeId(u), NodeId(v));
+            edges.push(InputEdge {
+                u: NodeId(u),
+                v: NodeId(v),
+                original_edge_id: EdgeId(i as u32),
+            });
+        }
+        let contractible = [0u8; 5];
+        let direct = try_compress_degree2_direct_graph(&graph, &contractible).unwrap();
+        let legacy = compress_borrowed(5, &edges, &contractible);
+        assert!(legacy.success);
+        let stats = |s: &CompressionStats| {
+            (
+                s.input_nodes,
+                s.input_edges,
+                s.core_nodes,
+                s.core_edges_count,
+                s.macro_count,
+                s.macro_series,
+                s.macro_parallel,
+                s.series_reductions,
+                s.parallel_reductions,
+                s.iterations,
+                s.fully_sp_reducible,
+            )
+        };
+        assert_eq!(stats(&direct.tree.stats), stats(&legacy.tree.stats));
+        assert_eq!(direct.tree.core_nodes, legacy.tree.core_nodes);
+        assert_eq!(direct.tree.core_edges.len(), legacy.tree.core_edges.len());
+    }
+
+    #[test]
+    fn graph_fully_degree_two_cycles_fall_back_before_direct_build() {
+        for n in [2u32, 3, 5] {
+            let mut graph = crate::Graph::with_capacity(n as usize, n as usize);
+            graph.add_nodes_fast(n as usize);
+            for v in 0..n {
+                graph.add_edge(NodeId(v), NodeId((v + 1) % n));
+            }
+            let contractible = vec![1u8; n as usize];
+            assert!(try_compress_degree2_direct_graph(&graph, &contractible).is_none());
+        }
     }
 
     #[test]

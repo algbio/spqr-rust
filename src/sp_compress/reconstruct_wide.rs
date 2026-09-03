@@ -1023,14 +1023,27 @@ impl Builder {
         absorbed
     }
 
-    fn normalize_in_place(&mut self) -> Vec<Option<TreeNodeId>> {
+    fn normalize_in_place(&mut self) {
         let n = self.types.len();
+        let has_merge_candidate = (0..n).any(|i| {
+            let parent = self.parents[i];
+            parent.is_valid()
+                && parent.idx() != i
+                && matches!(self.types[i], SpqrNodeType::S | SpqrNodeType::P)
+                && self.types[parent.idx()] == self.types[i]
+                && !self.edges[i].is_empty()
+                && !self.edges[parent.idx()].is_empty()
+        });
+        if !has_merge_candidate {
+            self.absorbed.clear();
+            return;
+        }
         let absorbed_into = self.compute_absorbed_into();
         let any_absorbed = absorbed_into.iter().any(|a| a.is_some());
 
         if !any_absorbed {
-            self.absorbed = absorbed_into.clone();
-            return absorbed_into;
+            self.absorbed = absorbed_into;
+            return;
         }
 
         let mut group_by_rep: Vec<Vec<u64>> = vec![Vec::new(); n];
@@ -1086,8 +1099,7 @@ impl Builder {
             }
         }
 
-        self.absorbed = absorbed_into.clone();
-        absorbed_into
+        self.absorbed = absorbed_into;
     }
 
     fn merge_chain_into(

@@ -6,6 +6,7 @@ use crate::sp_compress::types32::{
     CompressionResult, CoreEdge, SpNode, SpNodeId, SpTree, SP_KIND_PARALLEL, SP_KIND_SERIES,
 };
 use crate::{stable_radix_sort_8bit, EdgeId, NodeId};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
 struct WorkEdge {
@@ -36,11 +37,22 @@ pub fn compress_borrowed(
     input_edges: &[crate::sp_compress::types32::InputEdge],
     contractible: &[u8],
 ) -> CompressionResult {
+    let debug_reduction32 = std::env::var_os("BF_DEBUG_SP_COMPRESS_REDUCTION32").is_some()
+        && input_edges.len() >= 1_000_000;
     let mut tree = SpTree::default();
     tree.stats.input_nodes = n_nodes;
     tree.stats.input_edges = input_edges.len() as u32;
 
+    let t_input_edges = Instant::now();
     tree.set_input_edges(input_edges);
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=input_edges ms={:.3} n_nodes={} edges={}",
+            t_input_edges.elapsed().as_secs_f64() * 1000.0,
+            n_nodes,
+            input_edges.len(),
+        );
+    }
 
     if contractible.len() < n_nodes as usize {
         return CompressionResult {
@@ -50,8 +62,14 @@ pub fn compress_borrowed(
         };
     }
 
+    let t_init_work = Instant::now();
     let mut arena = PNodeArena::new();
-    arena.reserve(input_edges.len() * 5 / 4 + 16);
+    let work_capacity_hint = input_edges
+        .len()
+        .saturating_add(input_edges.len() / 2)
+        .saturating_add(input_edges.len() / 4)
+        .saturating_add(16);
+    arena.reserve(work_capacity_hint);
 
     let mut adj = AdjStore::new();
 
@@ -60,7 +78,7 @@ pub fn compress_borrowed(
 
     let pnode_start = arena.bulk_init_atomic(input_edges);
 
-    let mut edges: Vec<WorkEdge> = Vec::with_capacity(input_edges.len() * 5 / 4 + 16);
+    let mut edges: Vec<WorkEdge> = Vec::with_capacity(work_capacity_hint);
     adj.init(n_nodes, input_edges.len());
 
     for (k, ie) in input_edges.iter().enumerate() {
@@ -87,6 +105,17 @@ pub fn compress_borrowed(
             apply_on_seen(r, edge_idx, &mut edges);
         }
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=init_work ms={:.3} work_edges={} adj_half_edges={} pmap_slots={} pmap_buckets={}",
+            t_init_work.elapsed().as_secs_f64() * 1000.0,
+            edges.len(),
+            adj.head.len(),
+            pmap.slots.len(),
+            pmap.buckets.len(),
+        );
+    }
+    let t_dirty_nodes = Instant::now();
     let mut node_dirty: Vec<NodeId> = Vec::new();
     let mut node_in_dirty: Vec<u64> = vec![0; (n_nodes as usize).div_ceil(64)];
 
@@ -103,7 +132,15 @@ pub fn compress_borrowed(
             }
         }
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=init_dirty_nodes ms={:.3} dirty_nodes={}",
+            t_dirty_nodes.elapsed().as_secs_f64() * 1000.0,
+            node_dirty.len(),
+        );
+    }
 
+    let t_dirty_pairs = Instant::now();
     let mut pair_dirty: Vec<PairKey> = Vec::new();
 
     if !pmap.buckets.is_empty() {
@@ -117,12 +154,20 @@ pub fn compress_borrowed(
             }
         }
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=init_dirty_pairs ms={:.3} dirty_pairs={}",
+            t_dirty_pairs.elapsed().as_secs_f64() * 1000.0,
+            pair_dirty.len(),
+        );
+    }
     let mut series_reductions: u32 = 0;
     let mut parallel_reductions: u32 = 0;
 
     let mut bucket_edges_buf: Vec<u32> = Vec::with_capacity(64);
     let mut kid_pnodes_buf: Vec<u32> = Vec::with_capacity(64);
 
+    let t_reduce = Instant::now();
     while !node_dirty.is_empty() || !pair_dirty.is_empty() {
         while let Some(v) = node_dirty.pop() {
             let v_idx = v.idx();
@@ -257,16 +302,40 @@ pub fn compress_borrowed(
             parallel_reductions += 1;
         }
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=reduce ms={:.3} series={} parallel={} work_edges={}",
+            t_reduce.elapsed().as_secs_f64() * 1000.0,
+            series_reductions,
+            parallel_reductions,
+            edges.len(),
+        );
+    }
 
+    let reduction_count = (series_reductions as usize)
+        .saturating_add(parallel_reductions as usize);
+    tree.macros.reserve(reduction_count.saturating_add(16));
+    tree.children.reserve(
+        reduction_count
+            .saturating_mul(2)
+            .saturating_add(16),
+    );
+    tree.core_edges.reserve(
+        input_edges
+            .len()
+            .saturating_sub(reduction_count)
+            .saturating_add(16),
+    );
+    let t_materialize = Instant::now();
     let mut node_used: Vec<u64> = vec![0u64; n_nodes.div_ceil(64)];
-
-    tree.children.reserve(input_edges.len());
 
     let mut mat_stack: Vec<(u32, u8)> = Vec::with_capacity(64);
     let mut mat_resolved: Vec<ChildRef> = Vec::with_capacity(64);
     let mut mat_sort_keys: Vec<MaterializedChildKey> = Vec::with_capacity(64);
     let mut mat_sort_scratch: Vec<MaterializedChildKey> = Vec::with_capacity(64);
-    let mut macro_first_edges: Vec<EdgeId> = Vec::with_capacity(64);
+    let mut macro_first_edges: Vec<EdgeId> = Vec::with_capacity(
+        reduction_count.saturating_add(16),
+    );
 
     for i in 0..edges.len() {
         let (epn, mut ce_u, mut ce_v) = {
@@ -301,6 +370,16 @@ pub fn compress_borrowed(
             child: root_ref,
         });
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=materialize ms={:.3} macros={} children={} core_edges={}",
+            t_materialize.elapsed().as_secs_f64() * 1000.0,
+            tree.macros.len(),
+            tree.children.len(),
+            tree.core_edges.len(),
+        );
+    }
+    let t_cleanup = Instant::now();
     arena.drop_storage();
     let _ = std::mem::take(&mut edges);
     adj.drop_storage();
@@ -308,17 +387,46 @@ pub fn compress_borrowed(
     let _ = std::mem::take(&mut node_dirty);
     let _ = std::mem::take(&mut node_in_dirty);
     let _ = std::mem::take(&mut pair_dirty);
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=cleanup ms={:.3}",
+            t_cleanup.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
 
+    let t_canon = Instant::now();
     canonize_series_orientation(&mut tree, &mut macro_first_edges);
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=canon_series ms={:.3}",
+            t_canon.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
 
+    let t_sort = Instant::now();
     radix_sort_core_edges(&mut tree.core_edges);
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=sort_core_edges ms={:.3}",
+            t_sort.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
 
+    let t_collect_core_nodes = Instant::now();
     for v_idx in 0..n_nodes {
         if (node_used[v_idx >> 6] & (1u64 << (v_idx & 63))) != 0 {
             tree.core_nodes.push(NodeId(v_idx as u32));
         }
     }
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=collect_core_nodes ms={:.3} core_nodes={}",
+            t_collect_core_nodes.elapsed().as_secs_f64() * 1000.0,
+            tree.core_nodes.len(),
+        );
+    }
 
+    let t_stats = Instant::now();
     tree.stats.iterations = 1;
     tree.stats.series_reductions = series_reductions;
     tree.stats.parallel_reductions = parallel_reductions;
@@ -331,11 +439,19 @@ pub fn compress_borrowed(
 
     tree.update_stats();
 
-    tree.macros.shrink_to_fit();
-    tree.children.shrink_to_fit();
-    tree.core_edges.shrink_to_fit();
+    // widen_tree copies these into new u64 columns right away, so shrinking here only adds copies
     tree.core_nodes.shrink_to_fit();
     tree.input_endpoints.shrink_to_fit();
+    if debug_reduction32 {
+        eprintln!(
+            "[sp-compress-reduction32] phase=stats_shrink ms={:.3} macros={} core_nodes={} core_edges={} input_endpoints={}",
+            t_stats.elapsed().as_secs_f64() * 1000.0,
+            tree.macros.len(),
+            tree.core_nodes.len(),
+            tree.core_edges.len(),
+            tree.input_endpoints.len(),
+        );
+    }
 
     CompressionResult {
         tree,

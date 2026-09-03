@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 typedef struct SpCompressHandle SpCompressHandle;
+typedef struct SpCompressLogicalPlan SpCompressLogicalPlan;
 typedef struct SpCompressSeparatorFactors SpCompressSeparatorFactors;
 
 typedef struct {
@@ -226,6 +227,34 @@ typedef struct {
     uint32_t core_node_inv_len;
 } SpCompressSnapshotView;
 
+typedef struct {
+    uint32_t source;
+    uint32_t target;
+    uint32_t real_edge;
+    uint32_t neighbor_tree_node;
+} SpCompressLogicalSkeletonEdge;
+
+typedef struct {
+    uint32_t root;
+    uint32_t node_count;
+    const uint8_t* node_types_ptr;
+    uint32_t node_types_len;
+    const uint32_t* node_parents_ptr;
+    uint32_t node_parents_len;
+    const uint32_t* child_offsets_ptr;
+    uint32_t child_offsets_len;
+    const uint32_t* children_ptr;
+    uint32_t children_len;
+} SpCompressLogicalPlanView;
+
+typedef struct {
+    uint32_t node_count;
+    const uint32_t* mapping_ptr;
+    uint32_t mapping_len;
+    const SpCompressLogicalSkeletonEdge* edges_ptr;
+    uint32_t edges_len;
+} SpCompressLogicalSkeletonView;
+
 SpCompressHandle* sp_compress_ffi(
     uint32_t n_nodes,
     const SpCompressInputEdge* edges_ptr,
@@ -234,6 +263,34 @@ SpCompressHandle* sp_compress_ffi(
     const uint8_t* contractible_ptr,
     uint32_t contractible_len,
     uint8_t build_core_spqr
+);
+
+SpCompressHandle* sp_compress_graph_ffi(
+    const SpqrGraphFFI* graph,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len,
+    uint8_t build_core_spqr
+);
+
+/*
+ * Consume handle and reconstruct from its retained macro/core decomposition.
+ * A non-null handle is consumed on every return path.  All views previously
+ * borrowed from it become invalid.  The returned SpqrResult owns its storage.
+ */
+struct SpqrResult* sp_compress_handle_reconstruct_graph_ffi(
+    SpCompressHandle* handle,
+    const SpqrGraphFFI* graph
+);
+
+/*
+ * Consume a retained wide macro/core handle and reconstruct the generic u32
+ * result without repeating compression or residual-core SPQR work. Every
+ * non-null handle is consumed, including a failed conversion; borrowed views
+ * become invalid and the returned result is released with spqr_result_free().
+ */
+struct SpqrResult* sp_compress_handle_reconstruct_graph_ffi_wide_to_u32(
+    SpCompressHandle* handle,
+    const SpqrGraphFFI* graph
 );
 
 SpCompressHandle* sp_compress_ffi64(
@@ -258,17 +315,69 @@ SpCompressHandle* sp_compress_from_snapshot_ffi(
     const SpCompressSnapshotView* snapshot
 );
 
+/*
+ * Consume a retained compression/core-SPQR handle and build a compact logical
+ * traversal plan. A non-null handle is consumed on every return path. There is
+ * deliberately no generic-SPQR fallback.
+ */
+SpCompressLogicalPlan* sp_compress_handle_into_logical_plan_ffi(
+    SpCompressHandle* handle
+);
+
+/* Transient-only compact route: build the owning logical plan directly from
+ * the u32 reduction without allocating a widened macro/core tree. Returns
+ * null when child IDs exceed the compact tag domain; there is no fallback. */
+SpCompressLogicalPlan* sp_compress_compact_logical_plan_ffi(
+    uint32_t n_nodes,
+    const SpCompressInputEdge* edges_ptr,
+    uint32_t edges_len,
+    uint32_t max_original_edge_id,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len
+);
+
+/* Build the same owning logical plan directly from a persisted snapshot. */
+SpCompressLogicalPlan* sp_compress_logical_plan_from_snapshot_ffi(
+    const SpCompressSnapshotView* snapshot
+);
+
+/* All pointers in this view borrow the plan and remain valid until it is
+ * released. The root is canonicalized to logical node 0. */
+SpCompressLogicalPlanView sp_compress_logical_plan_get_view(
+    const SpCompressLogicalPlan* handle
+);
+
+/* Materialize exactly one canonical logical skeleton into reusable scratch.
+ * Returned pointers remain valid only until the next materialization call on
+ * the same plan or until the plan is released. */
+SpCompressLogicalSkeletonView
+sp_compress_logical_plan_materialize_skeleton_ffi(
+    SpCompressLogicalPlan* handle,
+    uint32_t tree_node
+);
+
+void sp_compress_logical_plan_free(SpCompressLogicalPlan* handle);
+
 void sp_compress_free(SpCompressHandle* handle);
 
-uint8_t sp_compress_success(const SpCompressHandle* handle);
-
-/* Lossless normalized SPQR tree-edge factors. The returned owner borrows no
- * caller storage and must be released with sp_compress_separator_factors_free. */
+/* Build normalized raw SPQR tree-edge separator factors from a retained
+ * compression+core-SPQR handle. The returned factor owner belongs to the
+ * caller and must be released with sp_compress_separator_factors_free. */
 SpCompressSeparatorFactors* sp_compress_build_separator_factors(
     const SpCompressHandle* handle);
+SpCompressSeparatorFactors* sp_compress_build_separator_factors_graph(
+    SpCompressHandle* handle,
+    const SpqrGraphFFI* graph);
+SpCompressSeparatorFactors* sp_compress_build_separator_factors_indexed(
+    SpCompressHandle* handle,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint32_t edges_len);
 SpCompressSeparatorFactorView sp_compress_get_separator_factors(
     const SpCompressSeparatorFactors* factors);
 void sp_compress_separator_factors_free(SpCompressSeparatorFactors* factors);
+
+uint8_t sp_compress_success(const SpCompressHandle* handle);
 
 SpCompressTreeView sp_compress_get_tree(const SpCompressHandle* handle);
 SpCompressTreeView64 sp_compress_get_tree_u64(const SpCompressHandle* handle);
@@ -453,6 +562,24 @@ struct SpqrResult* sp_compress_reconstruct_with_timings_ffi(
     const SpCompressInputEdge* edges_ptr,
     uint32_t edges_len,
     uint32_t max_original_edge_id,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len,
+    SpCompressStats* out_stats,
+    SpCompressTimings* out_timings);
+
+struct SpqrResult* sp_compress_reconstruct_graph_ffi(
+    const SpqrGraphFFI* graph,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len);
+
+struct SpqrResult* sp_compress_reconstruct_graph_with_stats_ffi(
+    const SpqrGraphFFI* graph,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len,
+    SpCompressStats* out_stats);
+
+struct SpqrResult* sp_compress_reconstruct_graph_with_timings_ffi(
+    const SpqrGraphFFI* graph,
     const uint8_t* contractible_ptr,
     uint32_t contractible_len,
     SpCompressStats* out_stats,

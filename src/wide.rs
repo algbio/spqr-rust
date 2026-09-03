@@ -7663,6 +7663,19 @@ impl SpqrTree {
             return;
         }
 
+        let has_merge_candidate = (0..n).any(|i| {
+            let parent = self.node_parents[i];
+            parent.is_valid()
+                && parent.idx() != i
+                && matches!(self.node_types[i], SpqrNodeType::S | SpqrNodeType::P)
+                && self.node_types[parent.idx()] == self.node_types[i]
+                && self.skeleton_offsets[i + 1] != self.skeleton_offsets[i]
+                && self.skeleton_offsets[parent.idx() + 1] != self.skeleton_offsets[parent.idx()]
+        });
+        if !has_merge_candidate {
+            return;
+        }
+
         let mut parent_set: Vec<u64> = (0..n as u64).collect();
 
         fn find(p: &mut [u64], x: u64) -> u64 {

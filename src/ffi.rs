@@ -71,7 +71,6 @@ pub struct SpqrPackedSkeleton64 {
     pub second_edge: SpqrPackedU40Column64,
 }
 
-#[inline(always)]
 pub(crate) fn make_spqr_result64(inner: crate::wide::SpqrResult) -> *mut SpqrResult64 {
     let self_loops_u64 = inner.self_loops.iter().map(|edge| edge.0).collect();
     Box::into_raw(Box::new(SpqrResult64 {
@@ -130,16 +129,6 @@ unsafe fn graph64_mut<'a>(graph: *mut Graph64) -> Option<&'a mut crate::wide::Gr
     graph.as_mut().map(|graph| &mut graph.inner)
 }
 
-#[inline(always)]
-unsafe fn graph64_storage_mut<T, F>(graph: *mut Graph64, storage: F) -> *mut T
-where
-    F: for<'a> FnOnce(&'a mut crate::wide::Graph) -> Option<&'a mut [T]>,
-{
-    graph64_mut(graph)
-        .and_then(storage)
-        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
-}
-
 #[inline]
 unsafe fn graph64_node<'a>(graph: *const Graph64, node: u64) -> Option<&'a crate::wide::Graph> {
     let graph = graph64(graph)?;
@@ -177,67 +166,6 @@ unsafe fn tree64_node<'a>(
     let tree = tree64(tree)?;
     let node_idx = ffi_u64_to_usize(node_id)?;
     (node_idx < tree.len()).then(|| tree.node(crate::wide::TreeNodeId(node_id)))
-}
-
-#[inline(always)]
-unsafe fn ffi_slice_ptr<T>(values: Option<&[T]>, out_len: *mut u64) -> *const T {
-    if !out_len.is_null() {
-        *out_len = values.map_or(0, |slice| slice.len() as u64);
-    }
-    values.map_or(ptr::null(), |slice| slice.as_ptr())
-}
-
-#[inline(always)]
-unsafe fn ffi_packed_u40_ptrs(
-    values: Option<(&[u32], &[u8])>,
-    out_low: *mut *const u32,
-    out_high: *mut *const u8,
-    out_len: *mut u64,
-) -> bool {
-    if let Some((low, high)) = values {
-        if !out_low.is_null() {
-            *out_low = low.as_ptr();
-        }
-        if !out_high.is_null() {
-            *out_high = high.as_ptr();
-        }
-        if !out_len.is_null() {
-            *out_len = low.len() as u64;
-        }
-        true
-    } else {
-        if !out_low.is_null() {
-            *out_low = ptr::null();
-        }
-        if !out_high.is_null() {
-            *out_high = ptr::null();
-        }
-        if !out_len.is_null() {
-            *out_len = 0;
-        }
-        false
-    }
-}
-
-#[inline(always)]
-fn packed_u40_column(low: &[u32], high: &[u8]) -> SpqrPackedU40Column64 {
-    SpqrPackedU40Column64 {
-        low: low.as_ptr(),
-        high: high.as_ptr(),
-        count: low.len() as u64,
-    }
-}
-
-#[inline(always)]
-fn wide_graph_is_buildable(graph: &crate::wide::Graph) -> bool {
-    graph.num_nodes() <= ((i64::MAX - 2) / 3) as usize
-        && graph.num_edges().checked_mul(2).is_some()
-        && graph
-            .num_edges()
-            .checked_add(graph.num_nodes())
-            .and_then(|size| size.checked_mul(2))
-            .and_then(|size| size.checked_add(2))
-            .is_some()
 }
 
 #[inline]
@@ -348,37 +276,60 @@ pub extern "C" fn spqr_graph_new_split_packed_edge_storage_u40(
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_edge_storage_mut_u64(graph: *mut Graph64) -> *mut u64 {
-    graph64_storage_mut(graph, crate::wide::Graph::edge_storage_mut)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .edge_storage_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_packed_edge_storage_low_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u32 {
-    graph64_storage_mut(graph, crate::wide::Graph::packed_edge_storage_low_mut)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .packed_edge_storage_low_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_packed_edge_storage_high_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u8 {
-    graph64_storage_mut(graph, crate::wide::Graph::packed_edge_storage_high_mut)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .packed_edge_storage_high_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_split_packed_edge_storage_source_low_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u32 {
-    let storage = crate::wide::Graph::split_packed_edge_storage_source_low_mut;
-    graph64_storage_mut(graph, storage)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_packed_edge_storage_source_low_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_split_packed_edge_storage_source_high_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u8 {
-    let storage = crate::wide::Graph::split_packed_edge_storage_source_high_mut;
-    graph64_storage_mut(graph, storage)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_packed_edge_storage_source_high_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
@@ -398,16 +349,24 @@ pub unsafe extern "C" fn spqr_graph_allocate_split_packed_edge_storage_target_u4
 pub unsafe extern "C" fn spqr_graph_split_packed_edge_storage_target_low_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u32 {
-    let storage = crate::wide::Graph::split_packed_edge_storage_target_low_mut;
-    graph64_storage_mut(graph, storage)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_packed_edge_storage_target_low_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_split_packed_edge_storage_target_high_mut_u40(
     graph: *mut Graph64,
 ) -> *mut u8 {
-    let storage = crate::wide::Graph::split_packed_edge_storage_target_high_mut;
-    graph64_storage_mut(graph, storage)
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_packed_edge_storage_target_high_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
 #[no_mangle]
@@ -591,7 +550,11 @@ pub unsafe extern "C" fn spqr_graph_packed_half_edges_u40(
     let Some((low, high)) = graph.packed_edge_storage() else {
         return false;
     };
-    *out = packed_u40_column(low, high);
+    *out = SpqrPackedU40Column64 {
+        low: low.as_ptr(),
+        high: high.as_ptr(),
+        count: low.len() as u64,
+    };
     true
 }
 
@@ -611,8 +574,16 @@ pub unsafe extern "C" fn spqr_graph_split_packed_edges_u40(
     else {
         return false;
     };
-    *source = packed_u40_column(source_low, source_high);
-    *target = packed_u40_column(target_low, target_high);
+    *source = SpqrPackedU40Column64 {
+        low: source_low.as_ptr(),
+        high: source_high.as_ptr(),
+        count: source_low.len() as u64,
+    };
+    *target = SpqrPackedU40Column64 {
+        low: target_low.as_ptr(),
+        high: target_high.as_ptr(),
+        count: target_low.len() as u64,
+    };
     true
 }
 
@@ -1076,8 +1047,19 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_nodes_u64(
     tree: *const WideBCTreeFFI,
     out_len: *mut u64,
 ) -> *const u64 {
-    let values = tree.as_ref().and_then(|tree| tree.inner.nodes_flat_u64());
-    ffi_slice_ptr(values, out_len)
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let Some(tree) = tree.as_ref() else {
+        return ptr::null();
+    };
+    let Some(values) = tree.inner.nodes_flat_u64() else {
+        return ptr::null();
+    };
+    if !out_len.is_null() {
+        *out_len = values.len() as u64;
+    }
+    values.as_ptr()
 }
 
 #[no_mangle]
@@ -1085,8 +1067,19 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_edges_u64(
     tree: *const WideBCTreeFFI,
     out_len: *mut u64,
 ) -> *const u64 {
-    let values = tree.as_ref().and_then(|tree| tree.inner.edges_flat_u64());
-    ffi_slice_ptr(values, out_len)
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let Some(tree) = tree.as_ref() else {
+        return ptr::null();
+    };
+    let Some(values) = tree.inner.edges_flat_u64() else {
+        return ptr::null();
+    };
+    if !out_len.is_null() {
+        *out_len = values.len() as u64;
+    }
+    values.as_ptr()
 }
 
 #[no_mangle]
@@ -1096,8 +1089,31 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_nodes_u40(
     out_high: *mut *const u8,
     out_len: *mut u64,
 ) -> bool {
-    let values = tree.as_ref().and_then(|tree| tree.inner.nodes_flat_u40());
-    ffi_packed_u40_ptrs(values, out_low, out_high, out_len)
+    if !out_low.is_null() {
+        *out_low = ptr::null();
+    }
+    if !out_high.is_null() {
+        *out_high = ptr::null();
+    }
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let Some(tree) = tree.as_ref() else {
+        return false;
+    };
+    let Some((low, high)) = tree.inner.nodes_flat_u40() else {
+        return false;
+    };
+    if !out_low.is_null() {
+        *out_low = low.as_ptr();
+    }
+    if !out_high.is_null() {
+        *out_high = high.as_ptr();
+    }
+    if !out_len.is_null() {
+        *out_len = low.len() as u64;
+    }
+    true
 }
 
 #[no_mangle]
@@ -1107,8 +1123,31 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_edges_u40(
     out_high: *mut *const u8,
     out_len: *mut u64,
 ) -> bool {
-    let values = tree.as_ref().and_then(|tree| tree.inner.edges_flat_u40());
-    ffi_packed_u40_ptrs(values, out_low, out_high, out_len)
+    if !out_low.is_null() {
+        *out_low = ptr::null();
+    }
+    if !out_high.is_null() {
+        *out_high = ptr::null();
+    }
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let Some(tree) = tree.as_ref() else {
+        return false;
+    };
+    let Some((low, high)) = tree.inner.edges_flat_u40() else {
+        return false;
+    };
+    if !out_low.is_null() {
+        *out_low = low.as_ptr();
+    }
+    if !out_high.is_null() {
+        *out_high = high.as_ptr();
+    }
+    if !out_len.is_null() {
+        *out_len = low.len() as u64;
+    }
+    true
 }
 
 #[no_mangle]
@@ -1116,7 +1155,17 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_cut_vertices_u64(
     tree: *const WideBCTreeFFI,
     out_len: *mut u64,
 ) -> *const u64 {
-    ffi_slice_ptr(tree.as_ref().map(|tree| tree.inner.cut_vertices()), out_len)
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let Some(tree) = tree.as_ref() else {
+        return ptr::null();
+    };
+    let values = tree.inner.cut_vertices();
+    if !out_len.is_null() {
+        *out_len = values.len() as u64;
+    }
+    values.as_ptr()
 }
 
 #[no_mangle]
@@ -1125,13 +1174,25 @@ pub unsafe extern "C" fn spqr_build_u64(graph: *const Graph64) -> *mut SpqrResul
         return ptr::null_mut();
     }
     let graph_ref = &(*graph).inner;
-    if !wide_graph_is_buildable(graph_ref) {
+    if graph_ref.num_nodes() > ((i64::MAX - 2) / 3) as usize
+        || graph_ref.num_edges().checked_mul(2).is_none()
+        || graph_ref
+            .num_edges()
+            .checked_add(graph_ref.num_nodes())
+            .and_then(|size| size.checked_mul(2))
+            .and_then(|size| size.checked_add(2))
+            .is_none()
+    {
         return ptr::null_mut();
     }
     let Ok(inner) = catch_unwind(AssertUnwindSafe(|| crate::wide::build_spqr(graph_ref))) else {
         return ptr::null_mut();
     };
-    make_spqr_result64(inner)
+    let self_loops_u64 = inner.self_loops.iter().map(|edge| edge.0).collect();
+    Box::into_raw(Box::new(SpqrResult64 {
+        inner,
+        self_loops_u64,
+    }))
 }
 
 #[no_mangle]
@@ -1139,7 +1200,15 @@ pub unsafe extern "C" fn spqr_build_u64_releasing(graph: *mut Graph64) -> *mut S
     let Some(graph) = graph64_mut(graph) else {
         return ptr::null_mut();
     };
-    if !wide_graph_is_buildable(graph) {
+    if graph.num_nodes() > ((i64::MAX - 2) / 3) as usize
+        || graph.num_edges().checked_mul(2).is_none()
+        || graph
+            .num_edges()
+            .checked_add(graph.num_nodes())
+            .and_then(|size| size.checked_mul(2))
+            .and_then(|size| size.checked_add(2))
+            .is_none()
+    {
         return ptr::null_mut();
     }
     let Ok(inner) = catch_unwind(AssertUnwindSafe(|| {
@@ -1147,7 +1216,11 @@ pub unsafe extern "C" fn spqr_build_u64_releasing(graph: *mut Graph64) -> *mut S
     })) else {
         return ptr::null_mut();
     };
-    make_spqr_result64(inner)
+    let self_loops_u64 = inner.self_loops.iter().map(|edge| edge.0).collect();
+    Box::into_raw(Box::new(SpqrResult64 {
+        inner,
+        self_loops_u64,
+    }))
 }
 
 #[no_mangle]
@@ -1157,7 +1230,15 @@ pub unsafe extern "C" fn spqr_build_u64_payload_releasing(
     let Some(graph) = graph64_mut(graph) else {
         return ptr::null_mut();
     };
-    if !wide_graph_is_buildable(graph) {
+    if graph.num_nodes() > ((i64::MAX - 2) / 3) as usize
+        || graph.num_edges().checked_mul(2).is_none()
+        || graph
+            .num_edges()
+            .checked_add(graph.num_nodes())
+            .and_then(|size| size.checked_mul(2))
+            .and_then(|size| size.checked_add(2))
+            .is_none()
+    {
         return ptr::null_mut();
     }
     let Ok(inner) = catch_unwind(AssertUnwindSafe(|| {
@@ -1233,14 +1314,19 @@ pub unsafe extern "C" fn spqr_payload_tree_packed_skeleton_u64(
         return false;
     };
     let pair_count = columns.first_tree_low.len() as u64;
+    let column = |low: &[u32], high: &[u8]| SpqrPackedU40Column64 {
+        low: low.as_ptr(),
+        high: high.as_ptr(),
+        count: low.len() as u64,
+    };
     *out = SpqrPackedSkeleton64 {
         edge_words: columns.edge_words,
         edge_count: columns.edge_count as u64,
         first_virtual: columns.first_virtual,
-        first_tree: packed_u40_column(columns.first_tree_low, columns.first_tree_high),
-        first_edge: packed_u40_column(columns.first_edge_low, columns.first_edge_high),
-        second_tree: packed_u40_column(columns.second_tree_low, columns.second_tree_high),
-        second_edge: packed_u40_column(columns.second_edge_low, columns.second_edge_high),
+        first_tree: column(columns.first_tree_low, columns.first_tree_high),
+        first_edge: column(columns.first_edge_low, columns.first_edge_high),
+        second_tree: column(columns.second_tree_low, columns.second_tree_high),
+        second_edge: column(columns.second_edge_low, columns.second_edge_high),
     };
     out.first_tree.count == pair_count
         && out.first_edge.count == pair_count
@@ -1320,7 +1406,11 @@ pub unsafe extern "C" fn spqr_payload_tree_node_mapping_u40(
     let Some((low, high)) = tree.packed_node_mapping() else {
         return false;
     };
-    *out = packed_u40_column(low, high);
+    *out = SpqrPackedU40Column64 {
+        low: low.as_ptr(),
+        high: high.as_ptr(),
+        count: low.len() as u64,
+    };
     true
 }
 
@@ -1346,12 +1436,17 @@ pub unsafe extern "C" fn spqr_result_self_loops_u64(
     result: *const SpqrResult64,
     out_len: *mut u64,
 ) -> *const u64 {
-    ffi_slice_ptr(
-        result
-            .as_ref()
-            .map(|result| result.self_loops_u64.as_slice()),
-        out_len,
-    )
+    if result.is_null() {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        return ptr::null();
+    }
+    let loops = &(*result).self_loops_u64;
+    if !out_len.is_null() {
+        *out_len = loops.len() as u64;
+    }
+    loops.as_ptr()
 }
 
 #[no_mangle]
@@ -1419,7 +1514,19 @@ pub unsafe extern "C" fn spqr_tree_skeleton_num_edges_u64(
     tree: *const crate::wide::SpqrTree,
     node_id: u64,
 ) -> u64 {
-    tree64_node(tree, node_id).map_or(0, |node| node.skeleton.num_edges() as u64)
+    if tree.is_null() {
+        return 0;
+    }
+    let Some(node_idx) = ffi_u64_to_usize(node_id) else {
+        return 0;
+    };
+    let tree = &*tree;
+    if node_idx >= tree.len() {
+        return 0;
+    }
+    tree.node(crate::wide::TreeNodeId(node_id))
+        .skeleton
+        .num_edges() as u64
 }
 
 #[no_mangle]
@@ -1427,7 +1534,19 @@ pub unsafe extern "C" fn spqr_tree_skeleton_num_nodes_u64(
     tree: *const crate::wide::SpqrTree,
     node_id: u64,
 ) -> u64 {
-    tree64_node(tree, node_id).map_or(0, |node| node.skeleton.num_nodes)
+    if tree.is_null() {
+        return 0;
+    }
+    let Some(node_idx) = ffi_u64_to_usize(node_id) else {
+        return 0;
+    };
+    let tree = &*tree;
+    if node_idx >= tree.len() {
+        return 0;
+    }
+    tree.node(crate::wide::TreeNodeId(node_id))
+        .skeleton
+        .num_nodes
 }
 
 #[no_mangle]
@@ -1443,10 +1562,17 @@ pub unsafe extern "C" fn spqr_tree_skeleton_poles_u64(
     if !pole2.is_null() {
         *pole2 = ffi_u64_invalid();
     }
-    let Some(node) = tree64_node(tree, node_id) else {
+    if tree.is_null() {
+        return;
+    }
+    let Some(node_idx) = ffi_u64_to_usize(node_id) else {
         return;
     };
-    let (p1, p2) = node.skeleton.poles();
+    let tree = &*tree;
+    if node_idx >= tree.len() {
+        return;
+    }
+    let (p1, p2) = tree.node(crate::wide::TreeNodeId(node_id)).skeleton.poles();
     if !pole1.is_null() {
         *pole1 = ffi_u64_or_invalid(p1.0);
     }
@@ -1470,13 +1596,20 @@ pub unsafe extern "C" fn spqr_tree_skeleton_edge_u64(
     (*out).real_edge = ffi_u64_invalid();
     (*out).twin_tree_node = ffi_u64_invalid();
     (*out).is_virtual = false;
+    if tree.is_null() {
+        return;
+    }
+    let Some(node_idx) = ffi_u64_to_usize(node_id) else {
+        return;
+    };
     let Some(edge_idx_usize) = ffi_u64_to_usize(edge_idx) else {
         return;
     };
-    let Some(node) = tree64_node(tree, node_id) else {
+    let tree = &*tree;
+    if node_idx >= tree.len() {
         return;
-    };
-    let skeleton = node.skeleton;
+    }
+    let skeleton = tree.node(crate::wide::TreeNodeId(node_id)).skeleton;
     if edge_idx_usize >= skeleton.edges.len() {
         return;
     }
@@ -1494,13 +1627,20 @@ pub unsafe extern "C" fn spqr_tree_skeleton_original_node_u64(
     tree_node_id: u64,
     local_node: u64,
 ) -> u64 {
+    if tree.is_null() {
+        return ffi_u64_invalid();
+    }
+    let Some(tree_node_idx) = ffi_u64_to_usize(tree_node_id) else {
+        return ffi_u64_invalid();
+    };
     let Some(local_idx) = ffi_u64_to_usize(local_node) else {
         return ffi_u64_invalid();
     };
-    let Some(node) = tree64_node(tree, tree_node_id) else {
+    let tree = &*tree;
+    if tree_node_idx >= tree.len() {
         return ffi_u64_invalid();
-    };
-    let skeleton = node.skeleton;
+    }
+    let skeleton = tree.node(crate::wide::TreeNodeId(tree_node_id)).skeleton;
     if local_idx >= skeleton.node_to_original.len() {
         return ffi_u64_invalid();
     }
@@ -1661,10 +1801,17 @@ pub unsafe extern "C" fn spqr_tree_edge_mapping_raw_u64(
     tree: *const crate::wide::SpqrTree,
     out_len: *mut u64,
 ) -> *const u64 {
-    ffi_slice_ptr(
-        tree.as_ref().map(|tree| tree.edge_to_tree_node.as_slice()),
-        out_len,
-    ) as *const u64
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if tree.is_null() {
+        return ptr::null();
+    }
+    let mapping = &(*tree).edge_to_tree_node;
+    if !out_len.is_null() {
+        *out_len = mapping.len() as u64;
+    }
+    mapping.as_ptr() as *const u64
 }
 
 #[no_mangle]
@@ -1759,24 +1906,30 @@ pub unsafe extern "C" fn spqr_tree_info_u64(
 pub unsafe extern "C" fn spqr_tree_node_types_raw_u64(
     tree: *const crate::wide::SpqrTree,
 ) -> *const u8 {
-    tree.as_ref()
-        .map_or(ptr::null(), |tree| tree.node_types.as_ptr() as *const u8)
+    if tree.is_null() {
+        return ptr::null();
+    }
+    (*tree).node_types.as_ptr() as *const u8
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_tree_node_parents_raw_u64(
     tree: *const crate::wide::SpqrTree,
 ) -> *const u64 {
-    tree.as_ref()
-        .map_or(ptr::null(), |tree| tree.node_parents.as_ptr() as *const u64)
+    if tree.is_null() {
+        return ptr::null();
+    }
+    (*tree).node_parents.as_ptr() as *const u64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_tree_children_offsets_raw_u64(
     tree: *const crate::wide::SpqrTree,
 ) -> *const u64 {
-    tree.as_ref()
-        .map_or(ptr::null(), |tree| tree.children_offsets.as_ptr())
+    if tree.is_null() {
+        return ptr::null();
+    }
+    (*tree).children_offsets.as_ptr()
 }
 
 #[no_mangle]
@@ -1784,15 +1937,27 @@ pub unsafe extern "C" fn spqr_tree_children_raw_u64(
     tree: *const crate::wide::SpqrTree,
     out_len: *mut u64,
 ) -> *const u64 {
-    ffi_slice_ptr(tree.as_ref().map(|tree| tree.children.as_slice()), out_len) as *const u64
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if tree.is_null() {
+        return ptr::null();
+    }
+    let c = &(*tree).children;
+    if !out_len.is_null() {
+        *out_len = c.len() as u64;
+    }
+    c.as_ptr() as *const u64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_tree_skeleton_offsets_raw_u64(
     tree: *const crate::wide::SpqrTree,
 ) -> *const u64 {
-    tree.as_ref()
-        .map_or(ptr::null(), |tree| tree.skeleton_offsets.as_ptr())
+    if tree.is_null() {
+        return ptr::null();
+    }
+    (*tree).skeleton_offsets.as_ptr()
 }
 
 #[no_mangle]
@@ -1800,10 +1965,17 @@ pub unsafe extern "C" fn spqr_tree_skeleton_edges_raw_u64(
     tree: *const crate::wide::SpqrTree,
     out_len: *mut u64,
 ) -> *const crate::wide::SkeletonEdge {
-    ffi_slice_ptr(
-        tree.as_ref().map(|tree| tree.skeleton_edges.as_slice()),
-        out_len,
-    )
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if tree.is_null() {
+        return ptr::null();
+    }
+    let edges = &(*tree).skeleton_edges;
+    if !out_len.is_null() {
+        *out_len = edges.len() as u64;
+    }
+    edges.as_ptr()
 }
 
 #[no_mangle]
@@ -1841,8 +2013,10 @@ pub unsafe extern "C" fn spqr_tree_node_mapping_raw_u64(
 pub unsafe extern "C" fn spqr_tree_skeleton_num_nodes_raw_u64(
     tree: *const crate::wide::SpqrTree,
 ) -> *const u64 {
-    tree.as_ref()
-        .map_or(ptr::null(), |tree| tree.skeleton_num_nodes.as_ptr())
+    if tree.is_null() {
+        return ptr::null();
+    }
+    (*tree).skeleton_num_nodes.as_ptr()
 }
 
 #[no_mangle]
@@ -1926,6 +2100,38 @@ pub unsafe extern "C" fn spqr_graph_edge_src(graph: *const Graph, edge_id: u32) 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_graph_edge_dst(graph: *const Graph, edge_id: u32) -> u32 {
     (*graph).edge(EdgeId(edge_id)).dst.0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_graph_copy_edge_endpoints(
+    graph: *const Graph,
+    edge_ids: *const u32,
+    count: u32,
+    out_src: *mut u32,
+    out_dst: *mut u32,
+) -> bool {
+    if graph.is_null() {
+        return false;
+    }
+    if count != 0 && (edge_ids.is_null() || out_src.is_null() || out_dst.is_null()) {
+        return false;
+    }
+    let g = &*graph;
+    let n = count as usize;
+    let ids = slice::from_raw_parts(edge_ids, n);
+    let src = slice::from_raw_parts_mut(out_src, n);
+    let dst = slice::from_raw_parts_mut(out_dst, n);
+    let edge_count = g.num_edges();
+    for i in 0..n {
+        let eid = ids[i] as usize;
+        if eid >= edge_count {
+            return false;
+        }
+        let e = g.edge(EdgeId(ids[i]));
+        src[i] = e.src.0;
+        dst[i] = e.dst.0;
+    }
+    true
 }
 
 #[no_mangle]
@@ -2200,6 +2406,19 @@ pub const SPQR_NODE_TYPE_R: u8 = 2;
 #[no_mangle]
 pub unsafe extern "C" fn spqr_build(graph: *const Graph) -> *mut SpqrResult {
     Box::into_raw(Box::new(build_spqr(&*graph)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_build_no_multi_edges(graph: *const Graph) -> *mut SpqrResult {
+    if graph.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(result) = catch_unwind(AssertUnwindSafe(|| {
+        crate::build_spqr_raw_no_multi_edges(&*graph)
+    })) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(result))
 }
 
 #[no_mangle]

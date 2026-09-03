@@ -1,8 +1,10 @@
 use crate::sp_compress::types::{CompressionInput, CompressionStats, SpTree};
 use crate::{
-    build_spqr_raw, build_spqr_raw_no_multi_edges, build_spqr_raw_no_self_loops, Graph, NodeId,
-    SpqrResult,
+    build_spqr_raw, build_spqr_raw_no_multi_edges, build_spqr_raw_no_self_loops,
+    build_spqr_raw_no_multi_edges_timed, build_spqr_raw_no_self_loops_timed,
+    build_spqr_raw_timed, Graph, NodeId, SpqrResult,
 };
+use std::time::Instant;
 
 pub(crate) struct CoreNodeMapper {
     remap: Vec<u32>,
@@ -133,12 +135,25 @@ pub(crate) fn build_core_spqr_parts_fast(
         return (None, Vec::new(), Vec::new());
     }
 
+    let debug = std::env::var_os("BF_DEBUG_CORE_SPQR_PARTS").is_some();
     let inv: &[NodeId] = &macro_tree.core_nodes;
+
+    let t_mapper = Instant::now();
     let mapper = CoreNodeMapper::new(n_nodes as usize, inv);
+    if debug {
+        eprintln!(
+            "[core-spqr-parts] phase=mapper ms={:.3} n_orig={} core_nodes={} core_edges={}",
+            t_mapper.elapsed().as_secs_f64() * 1000.0,
+            n_nodes,
+            inv.len(),
+            macro_tree.core_edges.len(),
+        );
+    }
 
     let n_core = inv.len();
     let m_core = macro_tree.core_edges.len();
 
+    let t_graph = Instant::now();
     let mut graph = Graph::with_capacity(n_core, m_core);
     graph.add_nodes_fast(n_core);
     let mut has_self_loop = false;
@@ -148,8 +163,54 @@ pub(crate) fn build_core_spqr_parts_fast(
         has_self_loop |= u_remap == v_remap;
         graph.add_edge(NodeId(u_remap), NodeId(v_remap));
     }
+    if debug {
+        eprintln!(
+            "[core-spqr-parts] phase=graph_build ms={:.3} nodes={} edges={} has_self_loop={}",
+            t_graph.elapsed().as_secs_f64() * 1000.0,
+            n_core,
+            m_core,
+            has_self_loop as u8,
+        );
+    }
 
-    let spqr = if core_edges_have_no_non_loop_parallel(macro_tree) {
+    let t_parallel = Instant::now();
+    let no_non_loop_parallel = core_edges_have_no_non_loop_parallel(macro_tree);
+    if debug {
+        eprintln!(
+            "[core-spqr-parts] phase=parallel_check ms={:.3} no_non_loop_parallel={}",
+            t_parallel.elapsed().as_secs_f64() * 1000.0,
+            no_non_loop_parallel as u8,
+        );
+    }
+
+    let t_spqr = Instant::now();
+    let spqr = if debug {
+        let (spqr, st) = if no_non_loop_parallel {
+            build_spqr_raw_no_multi_edges_timed(&graph)
+        } else if has_self_loop {
+            build_spqr_raw_timed(&graph)
+        } else {
+            build_spqr_raw_no_self_loops_timed(&graph)
+        };
+        eprintln!(
+            "[core-spqr-parts] phase=raw_spqr ms={:.3} self_loop_scan_us={} precheck_us={} split_multi_us={} work_graph_us={} triconn_us={} relabel_us={} combine_us={} merge_us={} assemble_us={} tree_total_us={} components={} tree_nodes={} skeleton_edges={}",
+            t_spqr.elapsed().as_secs_f64() * 1000.0,
+            st.t_self_loop_scan_us,
+            st.t_precheck_us,
+            st.t_split_multi_edges_us,
+            st.t_work_graph_us,
+            st.t_triconn_us,
+            st.t_relabel_us,
+            st.t_combine_us,
+            st.t_merge_us,
+            st.t_assemble_us,
+            st.t_tree_total_us,
+            st.c_triconn_components,
+            st.c_tree_nodes,
+            st.c_tree_skeleton_edges,
+        );
+        spqr
+    } else if no_non_loop_parallel {
         build_spqr_raw_no_multi_edges(&graph)
     } else if has_self_loop {
         build_spqr_raw(&graph)
@@ -158,6 +219,36 @@ pub(crate) fn build_core_spqr_parts_fast(
     };
 
     (Some(spqr), Vec::new(), Vec::new())
+}
+
+/// Builds the core SPQR tree from the 32 bit SP tree, without widening ids to 64 bits.
+pub(crate) fn build_core_spqr_parts_fast32(
+    n_nodes: u32,
+    macro_tree: &crate::sp_compress::types32::SpTree,
+) -> Option<SpqrResult> {
+    if macro_tree.stats.fully_sp_reducible != 0 || macro_tree.core_edges.is_empty() {
+        return None;
+    }
+
+    let inv: &[NodeId] = &macro_tree.core_nodes;
+    let mapper = CoreNodeMapper::new(n_nodes as usize, inv);
+    let mut graph = Graph::with_capacity(inv.len(), macro_tree.core_edges.len());
+    graph.add_nodes_fast(inv.len());
+    let mut has_self_loop = false;
+    for edge in &macro_tree.core_edges {
+        let source = mapper.lookup(inv, edge.u);
+        let target = mapper.lookup(inv, edge.v);
+        has_self_loop |= source == target;
+        graph.add_edge(NodeId(source), NodeId(target));
+    }
+
+    Some(if core_edges_have_no_non_loop_parallel32(macro_tree) {
+        build_spqr_raw_no_multi_edges(&graph)
+    } else if has_self_loop {
+        build_spqr_raw(&graph)
+    } else {
+        build_spqr_raw_no_self_loops(&graph)
+    })
 }
 
 pub(crate) fn core_edges_have_no_non_loop_parallel(macro_tree: &SpTree) -> bool {
@@ -177,6 +268,27 @@ pub(crate) fn core_edges_have_no_non_loop_parallel(macro_tree: &SpTree) -> bool 
             }
         }
         prev = Some(key);
+    }
+    true
+}
+
+fn core_edges_have_no_non_loop_parallel32(
+    macro_tree: &crate::sp_compress::types32::SpTree,
+) -> bool {
+    let mut previous: Option<(u32, u32)> = None;
+    for edge in &macro_tree.core_edges {
+        if edge.u == edge.v {
+            continue;
+        }
+        let key = if edge.u <= edge.v {
+            (edge.u, edge.v)
+        } else {
+            (edge.v, edge.u)
+        };
+        if previous.is_some_and(|value| key <= value) {
+            return false;
+        }
+        previous = Some(key);
     }
     true
 }

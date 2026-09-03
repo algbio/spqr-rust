@@ -21,12 +21,66 @@ fn bucket_sort_core_edges_by_pair(edges: &mut [CoreEdge]) {
     edges.sort_unstable_by_key(|e| (e.u, e.v));
 }
 
+enum EdgeXors {
+    U40 { low: Vec<u32>, high: Vec<u8> },
+    U64(Vec<u64>),
+}
+
+impl EdgeXors {
+    fn new(len: usize, edge_count: usize) -> Self {
+        if u64::try_from(edge_count).is_ok_and(|count| count <= 1u64 << 40) {
+            Self::U40 {
+                low: vec![0; len],
+                high: vec![0; len],
+            }
+        } else {
+            Self::U64(vec![0; len])
+        }
+    }
+
+    fn empty_like(&self, len: usize) -> Self {
+        match self {
+            Self::U40 { .. } => Self::U40 {
+                low: vec![0; len],
+                high: vec![0; len],
+            },
+            Self::U64(_) => Self::U64(vec![0; len]),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> u64 {
+        match self {
+            Self::U40 { low, high } => u64::from(low[index]) | (u64::from(high[index]) << 32),
+            Self::U64(values) => values[index],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, index: usize, value: u64) {
+        match self {
+            Self::U40 { low, high } => {
+                low[index] = value as u32;
+                high[index] = (value >> 32) as u8;
+            }
+            Self::U64(values) => values[index] = value,
+        }
+    }
+
+    #[inline]
+    fn xor(&mut self, index: usize, value: u64) {
+        match self {
+            Self::U40 { low, high } => {
+                low[index] ^= value as u32;
+                high[index] ^= (value >> 32) as u8;
+            }
+            Self::U64(values) => values[index] ^= value,
+        }
+    }
+}
+
 enum IncidentMap {
-    Dense {
-        inc0: Vec<u64>,
-        inc1: Vec<u64>,
-        touched: Vec<u64>,
-    },
+    Dense { edges: EdgeXors, count: Vec<u8> },
     Sparse(SparseIncidentMap),
 }
 
@@ -38,9 +92,8 @@ impl IncidentMap {
         let dense_limit = n_edges.saturating_mul(MAX_DENSE_EDGE_OVERHEAD);
         if n_nodes <= MIN_DENSE_NODES || n_nodes <= dense_limit {
             return Self::Dense {
-                inc0: vec![u64::MAX; n_nodes],
-                inc1: vec![u64::MAX; n_nodes],
-                touched: Vec::new(),
+                edges: EdgeXors::new(n_nodes, n_edges),
+                count: vec![0; n_nodes],
             };
         }
 
@@ -50,22 +103,14 @@ impl IncidentMap {
     #[inline]
     fn add(&mut self, v: u64, edge: u64) -> Option<()> {
         match self {
-            Self::Dense {
-                inc0,
-                inc1,
-                touched,
-            } => {
+            Self::Dense { edges, count } => {
                 let idx = v as usize;
-                if inc0[idx] == u64::MAX {
-                    inc0[idx] = edge;
-                    touched.push(v);
-                    Some(())
-                } else if inc1[idx] == u64::MAX {
-                    inc1[idx] = edge;
-                    Some(())
-                } else {
-                    None
+                if count[idx] == 2 {
+                    return None;
                 }
+                edges.xor(idx, edge);
+                count[idx] += 1;
+                Some(())
             }
             Self::Sparse(map) => map.add(v, edge),
         }
@@ -74,32 +119,18 @@ impl IncidentMap {
     #[inline]
     fn other(&self, v: u64, edge: u64) -> Option<u64> {
         match self {
-            Self::Dense { inc0, inc1, .. } => {
-                other_contractible_edge_dense(v as usize, edge, inc0, inc1)
+            Self::Dense { edges, count } => {
+                (count[v as usize] == 2).then(|| edges.get(v as usize) ^ edge)
             }
             Self::Sparse(map) => map.other(v, edge),
-        }
-    }
-
-    fn all_touched_have_two_incidents(&self) -> bool {
-        match self {
-            Self::Dense {
-                inc0,
-                inc1,
-                touched,
-            } => touched
-                .iter()
-                .all(|&v| inc0[v as usize] != u64::MAX && inc1[v as usize] != u64::MAX),
-            Self::Sparse(map) => map.all_touched_have_two_incidents(),
         }
     }
 }
 
 struct SparseIncidentMap {
     keys: Vec<u64>,
-    inc0: Vec<u64>,
-    inc1: Vec<u64>,
-    touched: Vec<u64>,
+    edges: EdgeXors,
+    count: Vec<u8>,
     len: usize,
     mask: usize,
 }
@@ -113,9 +144,8 @@ impl SparseIncidentMap {
         }
         Self {
             keys: vec![u64::MAX; cap],
-            inc0: vec![u64::MAX; cap],
-            inc1: vec![u64::MAX; cap],
-            touched: Vec::new(),
+            edges: EdgeXors::new(cap, n_edges),
+            count: vec![0; cap],
             len: 0,
             mask: cap - 1,
         }
@@ -132,8 +162,9 @@ impl SparseIncidentMap {
     fn grow(&mut self) {
         let new_cap = self.keys.len() * 2;
         let old_keys = std::mem::replace(&mut self.keys, vec![u64::MAX; new_cap]);
-        let old_inc0 = std::mem::replace(&mut self.inc0, vec![u64::MAX; new_cap]);
-        let old_inc1 = std::mem::replace(&mut self.inc1, vec![u64::MAX; new_cap]);
+        let new_edges = self.edges.empty_like(new_cap);
+        let old_edges = std::mem::replace(&mut self.edges, new_edges);
+        let old_count = std::mem::replace(&mut self.count, vec![0; new_cap]);
         self.mask = new_cap - 1;
 
         for (i, &key) in old_keys.iter().enumerate() {
@@ -142,8 +173,8 @@ impl SparseIncidentMap {
             }
             let slot = self.find_slot_for_insert(key);
             self.keys[slot] = key;
-            self.inc0[slot] = old_inc0[i];
-            self.inc1[slot] = old_inc1[i];
+            self.edges.set(slot, old_edges.get(i));
+            self.count[slot] = old_count[i];
         }
     }
 
@@ -181,49 +212,28 @@ impl SparseIncidentMap {
         let slot = self.find_slot_for_insert(key);
         self.keys[slot] = key;
         self.len += 1;
-        self.touched.push(key);
         slot
     }
 
     fn add(&mut self, v: u64, edge: u64) -> Option<()> {
         let slot = self.slot_or_insert(v);
-        if self.inc0[slot] == u64::MAX {
-            self.inc0[slot] = edge;
-            Some(())
-        } else if self.inc1[slot] == u64::MAX {
-            self.inc1[slot] = edge;
-            Some(())
-        } else {
-            None
+        if self.count[slot] == 2 {
+            return None;
         }
+        self.edges.xor(slot, edge);
+        self.count[slot] += 1;
+        Some(())
     }
 
     fn other(&self, v: u64, edge: u64) -> Option<u64> {
         let slot = self.find_existing_slot(v)?;
-        let a = self.inc0[slot];
-        let b = self.inc1[slot];
-        if a == edge && b != u64::MAX {
-            Some(b)
-        } else if b == edge && a != u64::MAX {
-            Some(a)
-        } else {
-            None
-        }
-    }
-
-    fn all_touched_have_two_incidents(&self) -> bool {
-        self.touched.iter().all(|&v| {
-            let slot = self
-                .find_existing_slot(v)
-                .expect("touched sparse incident node missing");
-            self.inc0[slot] != u64::MAX && self.inc1[slot] != u64::MAX
-        })
+        (self.count[slot] == 2).then(|| self.edges.get(slot) ^ edge)
     }
 }
 
 trait DirectEdges {
     fn len(&self) -> usize;
-    fn endpoint(&self, i: usize) -> (u64, u64);
+    fn endpoint(&self, i: usize) -> Option<(u64, u64)>;
     fn original_edge_id(&self, i: usize) -> EdgeId;
 }
 
@@ -239,13 +249,214 @@ impl DirectEdges for IndexedEdges<'_> {
     }
 
     #[inline]
-    fn endpoint(&self, i: usize) -> (u64, u64) {
-        (self.src[i], self.dst[i])
+    fn endpoint(&self, i: usize) -> Option<(u64, u64)> {
+        Some((self.src[i], self.dst[i]))
     }
 
     #[inline]
     fn original_edge_id(&self, i: usize) -> EdgeId {
         EdgeId(i as u64)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_u40_endpoint(low: u32, high: u8) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
+struct PackedIndexedEdges<'a> {
+    src_low: &'a [u32],
+    dst_low: &'a [u32],
+    src_high: &'a [u8],
+    dst_high: &'a [u8],
+}
+
+impl DirectEdges for PackedIndexedEdges<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.src_low.len()
+    }
+
+    #[inline]
+    fn endpoint(&self, i: usize) -> Option<(u64, u64)> {
+        Some((
+            decode_u40_endpoint(self.src_low[i], self.src_high[i]),
+            decode_u40_endpoint(self.dst_low[i], self.dst_high[i]),
+        ))
+    }
+
+    #[inline]
+    fn original_edge_id(&self, i: usize) -> EdgeId {
+        EdgeId(i as u64)
+    }
+}
+
+enum EdgeSelectionIds<'a> {
+    U40 { low: &'a [u32], high: &'a [u8] },
+    U64(&'a [u64]),
+}
+
+impl EdgeSelectionIds<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::U40 { low, .. } => low.len(),
+            Self::U64(ids) => ids.len(),
+        }
+    }
+
+    #[inline]
+    fn edge_id(&self, index: usize) -> u64 {
+        match self {
+            Self::U40 { low, high } => decode_u40_endpoint(low[index], high[index]),
+            Self::U64(ids) => ids[index],
+        }
+    }
+}
+
+pub(crate) struct EdgeSelection<'a> {
+    identity_prefix_len: u64,
+    begin: u64,
+    count: usize,
+    ids: EdgeSelectionIds<'a>,
+}
+
+impl<'a> EdgeSelection<'a> {
+    fn new(
+        identity_prefix_len: u64,
+        total_len: u64,
+        begin: u64,
+        count: u64,
+        ids: EdgeSelectionIds<'a>,
+    ) -> Option<Self> {
+        let packed_len = total_len.checked_sub(identity_prefix_len)?;
+        if u64::try_from(ids.len()).ok()? != packed_len
+            || begin > total_len
+            || count > total_len - begin
+        {
+            return None;
+        }
+
+        Some(Self {
+            identity_prefix_len,
+            begin,
+            count: usize::try_from(count).ok()?,
+            ids,
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn edge_id(&self, index: usize) -> u64 {
+        debug_assert!(index < self.count);
+        let position = self.begin + index as u64;
+        if position < self.identity_prefix_len {
+            position
+        } else {
+            self.ids
+                .edge_id((position - self.identity_prefix_len) as usize)
+        }
+    }
+}
+
+pub(crate) fn edge_selection_u64(
+    identity_prefix_len: u64,
+    total_len: u64,
+    begin: u64,
+    count: u64,
+    ids: &[u64],
+) -> Option<EdgeSelection<'_>> {
+    EdgeSelection::new(
+        identity_prefix_len,
+        total_len,
+        begin,
+        count,
+        EdgeSelectionIds::U64(ids),
+    )
+}
+
+pub(crate) fn edge_selection_u40<'a>(
+    identity_prefix_len: u64,
+    total_len: u64,
+    begin: u64,
+    count: u64,
+    low: &'a [u32],
+    high: &'a [u8],
+) -> Option<EdgeSelection<'a>> {
+    if low.len() != high.len() {
+        return None;
+    }
+    EdgeSelection::new(
+        identity_prefix_len,
+        total_len,
+        begin,
+        count,
+        EdgeSelectionIds::U40 { low, high },
+    )
+}
+
+struct SelectedIndexedEdges<'a> {
+    src: &'a [u64],
+    dst: &'a [u64],
+    selection: EdgeSelection<'a>,
+}
+
+impl DirectEdges for SelectedIndexedEdges<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.selection.len()
+    }
+
+    #[inline]
+    fn endpoint(&self, i: usize) -> Option<(u64, u64)> {
+        let edge_id = self.selection.edge_id(i);
+        if edge_id >= crate::sp_compress::wide::TAG_BIT {
+            return None;
+        }
+        let edge_id = usize::try_from(edge_id).ok()?;
+        Some((*self.src.get(edge_id)?, *self.dst.get(edge_id)?))
+    }
+
+    #[inline]
+    fn original_edge_id(&self, i: usize) -> EdgeId {
+        EdgeId(self.selection.edge_id(i))
+    }
+}
+
+struct PackedSelectedIndexedEdges<'a> {
+    src_low: &'a [u32],
+    dst_low: &'a [u32],
+    src_high: &'a [u8],
+    dst_high: &'a [u8],
+    selection: EdgeSelection<'a>,
+}
+
+impl DirectEdges for PackedSelectedIndexedEdges<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.selection.len()
+    }
+
+    #[inline]
+    fn endpoint(&self, i: usize) -> Option<(u64, u64)> {
+        let edge_id = self.selection.edge_id(i);
+        if edge_id >= crate::sp_compress::wide::TAG_BIT {
+            return None;
+        }
+        let edge_id = usize::try_from(edge_id).ok()?;
+        Some((
+            decode_u40_endpoint(*self.src_low.get(edge_id)?, *self.src_high.get(edge_id)?),
+            decode_u40_endpoint(*self.dst_low.get(edge_id)?, *self.dst_high.get(edge_id)?),
+        ))
+    }
+
+    #[inline]
+    fn original_edge_id(&self, i: usize) -> EdgeId {
+        EdgeId(self.selection.edge_id(i))
     }
 }
 
@@ -259,6 +470,77 @@ pub(crate) fn try_compress_degree2_direct_indexed_u64(
         return None;
     }
     try_compress_degree2_direct_impl(n_nodes, IndexedEdges { src, dst }, contractible)
+}
+
+pub(crate) fn try_compress_degree2_direct_indexed_u40(
+    n_nodes: u64,
+    src_low: &[u32],
+    dst_low: &[u32],
+    src_high: &[u8],
+    dst_high: &[u8],
+    contractible: &[u8],
+) -> Option<CompressionResult> {
+    let len = src_low.len();
+    if dst_low.len() != len || src_high.len() != len || dst_high.len() != len {
+        return None;
+    }
+    try_compress_degree2_direct_impl(
+        n_nodes,
+        PackedIndexedEdges {
+            src_low,
+            dst_low,
+            src_high,
+            dst_high,
+        },
+        contractible,
+    )
+}
+
+pub(crate) fn try_compress_degree2_direct_indexed_subset_u64<'a>(
+    n_nodes: u64,
+    src: &'a [u64],
+    dst: &'a [u64],
+    contractible: &[u8],
+    selection: EdgeSelection<'a>,
+) -> Option<CompressionResult> {
+    if src.len() != dst.len() {
+        return None;
+    }
+    try_compress_degree2_direct_impl(
+        n_nodes,
+        SelectedIndexedEdges {
+            src,
+            dst,
+            selection,
+        },
+        contractible,
+    )
+}
+
+pub(crate) fn try_compress_degree2_direct_indexed_subset_u40<'a>(
+    n_nodes: u64,
+    src_low: &'a [u32],
+    dst_low: &'a [u32],
+    src_high: &'a [u8],
+    dst_high: &'a [u8],
+    contractible: &[u8],
+    selection: EdgeSelection<'a>,
+) -> Option<CompressionResult> {
+    let len = src_low.len();
+    if dst_low.len() != len || src_high.len() != len || dst_high.len() != len {
+        return None;
+    }
+    try_compress_degree2_direct_impl(
+        n_nodes,
+        PackedSelectedIndexedEdges {
+            src_low,
+            dst_low,
+            src_high,
+            dst_high,
+            selection,
+        },
+        contractible,
+    )
 }
 
 fn try_compress_degree2_direct_impl<E: DirectEdges>(
@@ -276,7 +558,7 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
 
     let mut incidents = IncidentMap::new(n, input_edges.len());
     for i in 0..input_edges.len() {
-        let (u_raw, v_raw) = input_edges.endpoint(i);
+        let (u_raw, v_raw) = input_edges.endpoint(i)?;
         let u = u_raw as usize;
         let v = v_raw as usize;
         if u >= n || v >= n {
@@ -295,9 +577,6 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
             }
         }
     }
-    if !incidents.all_touched_have_two_incidents() {
-        return None;
-    }
     let mut visited_edges = vec![0u64; input_edges.len().div_ceil(64)];
     let mut visited_count = 0usize;
     let mut core_items: Vec<CoreItem> = Vec::new();
@@ -307,7 +586,7 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
         if edge_marked(edge_idx, &visited_edges) {
             continue;
         }
-        let (u, v) = input_edges.endpoint(edge_idx);
+        let (u, v) = input_edges.endpoint(edge_idx)?;
         if u == v {
             mark_edge(edge_idx, &mut visited_edges);
             visited_count += 1;
@@ -341,7 +620,7 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
             visited_count += 1;
             path_children.push(make_child_edge(input_edges.original_edge_id(ei)));
 
-            let (ie_u, ie_v) = input_edges.endpoint(ei);
+            let (ie_u, ie_v) = input_edges.endpoint(ei)?;
             let next = if ie_u == cur {
                 ie_v
             } else if ie_v == cur {
@@ -373,6 +652,7 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
     if visited_count != input_edges.len() {
         return None;
     }
+    drop(incidents);
     bucket_sort_core_items_by_pair(&mut core_items);
 
     let mut grouped: Vec<CoreEdge> = Vec::with_capacity(core_items.len());
@@ -454,6 +734,7 @@ fn fbrq_contract_residual_degree2(
     }
 
     let mut degree = vec![0u8; n];
+    let mut degree_two = 0usize;
     for e in &edges {
         if e.u == e.v {
             continue;
@@ -463,10 +744,22 @@ fn fbrq_contract_residual_degree2(
         if u >= n || v >= n {
             return edges;
         }
-        degree[u] = degree[u].saturating_add(1).min(3);
-        degree[v] = degree[v].saturating_add(1).min(3);
+        for node in [u, v] {
+            match degree[node] {
+                0 => degree[node] = 1,
+                1 => {
+                    degree[node] = 2;
+                    degree_two += 1;
+                }
+                2 => {
+                    degree[node] = 3;
+                    degree_two -= 1;
+                }
+                _ => {}
+            }
+        }
     }
-    if !degree.contains(&2) {
+    if degree_two == 0 {
         return maybe_fbrq_group_parallel(tree, edges, group_parallel);
     }
 
@@ -482,10 +775,6 @@ fn fbrq_contract_residual_degree2(
             return edges;
         }
     }
-    if !incidents.all_touched_have_two_incidents() {
-        return edges;
-    }
-
     let mut visited = vec![0u64; edges.len().div_ceil(64)];
     let mut quotient: Vec<CoreEdge> = Vec::with_capacity(edges.len());
     let mut path: Vec<usize> = Vec::with_capacity(64);
@@ -626,19 +915,6 @@ fn maybe_fbrq_group_parallel(
 }
 
 #[inline]
-fn other_contractible_edge_dense(v: usize, edge: u64, inc0: &[u64], inc1: &[u64]) -> Option<u64> {
-    let a = inc0[v];
-    let b = inc1[v];
-    if a == edge && b != u64::MAX {
-        Some(b)
-    } else if b == edge && a != u64::MAX {
-        Some(a)
-    } else {
-        None
-    }
-}
-
-#[inline]
 fn ordered_pair(a: u64, b: u64) -> (u64, u64) {
     if a <= b {
         (a, b)
@@ -719,4 +995,29 @@ fn push_parallel_macro(
         children_count: children.len() as u64,
     });
     make_child_macro(mid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IncidentMap;
+
+    fn check_other(mut map: IncidentMap, node: u64, first: u64, second: u64) {
+        assert_eq!(map.other(node, first), None);
+        assert_eq!(map.add(node, first), Some(()));
+        assert_eq!(map.other(node, first), None);
+        assert_eq!(map.add(node, second), Some(()));
+        assert_eq!(map.other(node, first), Some(second));
+        assert_eq!(map.other(node, second), Some(first));
+        assert_eq!(map.add(node, second + 1), None);
+    }
+
+    #[test]
+    fn dense_incidents_keep_u40_edge_ids() {
+        check_other(IncidentMap::new(32, 1usize << 33), 7, 0, (1u64 << 32) + 9);
+    }
+
+    #[test]
+    fn sparse_incidents_keep_both_edges() {
+        check_other(IncidentMap::new(10_000, 2), 9_000, 0, 1);
+    }
 }

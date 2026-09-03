@@ -339,6 +339,7 @@ impl DenseU40 {
 #[derive(Clone, Copy, Debug)]
 enum EdgeColumn<'a> {
     Plain(&'a [u64]),
+    U32(&'a [u32]),
     Packed { low: &'a [u32], high: &'a [u8] },
 }
 
@@ -347,6 +348,7 @@ impl EdgeColumn<'_> {
     fn len(self) -> usize {
         match self {
             Self::Plain(values) => values.len(),
+            Self::U32(values) => values.len(),
             Self::Packed { low, high } => low.len().min(high.len()),
         }
     }
@@ -355,6 +357,7 @@ impl EdgeColumn<'_> {
     fn get(self, index: usize) -> u64 {
         match self {
             Self::Plain(values) => values[index],
+            Self::U32(values) => values[index] as u64,
             Self::Packed { low, high } => low[index] as u64 | ((high[index] as u64) << 32),
         }
     }
@@ -556,6 +559,21 @@ impl<'a> WideCsrGraph<'a> {
                 low: dst_low,
                 high: dst_high,
             },
+            workers,
+        )
+    }
+
+    pub(crate) fn from_u32_edge_arrays(
+        num_nodes: u64,
+        src: &'a [u32],
+        dst: &'a [u32],
+        workers: usize,
+    ) -> Result<Self, WideBCTreeError> {
+        let workers = csr_worker_count(src.len(), workers);
+        Self::from_columns(
+            num_nodes,
+            EdgeColumn::U32(src),
+            EdgeColumn::U32(dst),
             workers,
         )
     }
@@ -1371,6 +1389,17 @@ impl WideBCTree {
         let graph = WideCsrGraph::from_packed_edge_arrays(
             num_nodes, src_low, src_high, dst_low, dst_high, workers,
         )?;
+        let packed = num_nodes <= DFS_PACKED_MAX && graph.num_edges() <= DFS_PACKED_MAX;
+        Ok(Self::build_with_storage(&graph, packed, false, false, true))
+    }
+
+    pub(crate) fn from_u32_edge_arrays_cyclic_compact(
+        num_nodes: u64,
+        src: &[u32],
+        dst: &[u32],
+        workers: usize,
+    ) -> Result<Self, WideBCTreeError> {
+        let graph = WideCsrGraph::from_u32_edge_arrays(num_nodes, src, dst, workers)?;
         let packed = num_nodes <= DFS_PACKED_MAX && graph.num_edges() <= DFS_PACKED_MAX;
         Ok(Self::build_with_storage(&graph, packed, false, false, true))
     }

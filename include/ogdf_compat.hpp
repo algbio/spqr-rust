@@ -11,6 +11,7 @@
 #include <memory>
 #include <unordered_map>
 #include <cstdint>
+#include <stdexcept>
 
 namespace spqr {
 
@@ -217,6 +218,18 @@ class Graph {
     std::unique_ptr<spqr_rust::RustGraph> g_;
     std::vector<char> deletedEdge_;
     uint32_t deletedCount_ = 0;
+    uint32_t virtualNodeCount_ = UINT32_MAX;
+
+    bool virtualNoEdges_() const noexcept { return !g_; }
+    uint32_t rawEdgeEnd_() const { return virtualNoEdges_() ? 0u : g_->numEdges(); }
+    spqr_rust::RustGraph& requireRaw_() {
+        if (virtualNoEdges_()) throw std::runtime_error("virtual no-edge Graph has no RustGraph backing");
+        return *g_;
+    }
+    const spqr_rust::RustGraph& requireRaw_() const {
+        if (virtualNoEdges_()) throw std::runtime_error("virtual no-edge Graph has no RustGraph backing");
+        return *g_;
+    }
 
     bool isDeleted_(uint32_t eidx) const {
         return !deletedEdge_.empty() && eidx < deletedEdge_.size() && deletedEdge_[eidx];
@@ -251,29 +264,49 @@ public:
             bool operator==(It o) const { return i == o.i; }
         };
         It begin() const {
-            It it{g, 0, g->g_->numEdges()};
+            const uint32_t raw = g->rawEdgeEnd_();
+            It it{g, 0, raw};
             it.advance_to_live();
             return it;
         }
         It end() const {
-            uint32_t raw = g->g_->numEdges();
+            const uint32_t raw = g->rawEdgeEnd_();
             return {g, raw, raw};
         }
         uint32_t size() const { return g->numberOfEdges(); }
     };
 
-    Graph() : g_(std::make_unique<spqr_rust::RustGraph>()), nodes{this}, edges{this} {}
+    Graph() : Graph(0, 0) {}
+    Graph(uint32_t nodeCapacity, uint32_t edgeCapacity)
+        : g_(std::make_unique<spqr_rust::RustGraph>(nodeCapacity, edgeCapacity)),
+          nodes{this}, edges{this} {}
     
-    node newNode() { return node{g_->addNode()}; }
-    node newNodes(uint32_t count) { return node{g_->addNodes(count)}; }
-    edge newEdge(node u, node v) { return edge{g_->addEdge(u.idx, v.idx)}; }
+    void makeVirtualNodesNoEdges(uint32_t count) {
+        g_.reset();
+        deletedEdge_.clear();
+        deletedCount_ = 0;
+        virtualNodeCount_ = count;
+    }
+
+    void clear() {
+        g_ = std::make_unique<spqr_rust::RustGraph>(0, 0);
+        deletedEdge_.clear();
+        deletedCount_ = 0;
+        virtualNodeCount_ = UINT32_MAX;
+    }
+
+    node newNode() { return node{requireRaw_().addNode()}; }
+    node newNodes(uint32_t count) { return node{requireRaw_().addNodes(count)}; }
+    edge newEdge(node u, node v) { return edge{requireRaw_().addEdge(u.idx, v.idx)}; }
     edge newEdgesBatchFlat(const uint32_t* endpoints, uint32_t count) {
-        uint32_t first = g_->numEdges();
-        g_->addEdgesBatchFlat(endpoints, count);
+        auto& raw = requireRaw_();
+        uint32_t first = raw.numEdges();
+        raw.addEdgesBatchFlat(endpoints, count);
         return edge{first};
     }
 
     void delEdge(edge e) {
+        if (virtualNoEdges_()) return;
         const uint32_t rawN = g_->numEdges();
         if (e.idx >= rawN) return;
         if (deletedEdge_.size() < rawN) deletedEdge_.resize(rawN, 0);
@@ -283,19 +316,20 @@ public:
         }
     }
     
-    uint32_t numberOfNodes() const { return g_->numNodes(); }
-    uint32_t numberOfEdges() const { return g_->numEdges() - deletedCount_; }
+    uint32_t numberOfNodes() const { return virtualNoEdges_() ? virtualNodeCount_ : g_->numNodes(); }
+    uint32_t numberOfEdges() const { return virtualNoEdges_() ? 0u : g_->numEdges() - deletedCount_; }
     
     node firstNode() const { return numberOfNodes() > 0 ? node{0u} : INVALID_NODE; }
     
-    node source(edge e) const { return node{g_->edgeSrc(e.idx)}; }
-    node target(edge e) const { return node{g_->edgeDst(e.idx)}; }
+    node source(edge e) const { return node{requireRaw_().edgeSrc(e.idx)}; }
+    node target(edge e) const { return node{requireRaw_().edgeDst(e.idx)}; }
     
     NodesRange nodes;
     EdgesRange edges;
     
     template<typename F>
     void forEachAdj(node v, F&& f) const {
+        if (virtualNoEdges_()) return;
         if (deletedCount_ == 0) {
             g_->forEachNeighbor(v.idx, [&](uint32_t n, uint32_t e) { f(node{n}, edge{e}); });
         } else {
@@ -305,9 +339,10 @@ public:
         }
     }
 
-    uint32_t adjCursor(node v) const { return g_->adjCursor(v.idx); }
+    uint32_t adjCursor(node v) const { return virtualNoEdges_() ? 0u : g_->adjCursor(v.idx); }
 
     bool adjNext(uint32_t cursor, node& neighbor, edge& e, uint32_t& nextCursor) const {
+        if (virtualNoEdges_()) return false;
         uint32_t n, rawEdge, next = cursor;
         while (g_->adjNext(next, n, rawEdge, nextCursor)) {
             if (!isDeleted_(rawEdge)) {
@@ -322,12 +357,14 @@ public:
 
     
     uint32_t degree(node v) const {
+        if (virtualNoEdges_()) return 0u;
         if (deletedCount_ == 0) return g_->degree(v.idx);
         uint32_t c = 0;
         g_->forEachNeighbor(v.idx, [&](uint32_t, uint32_t e) { if (!isDeleted_(e)) ++c; });
         return c;
     }
     uint32_t outdeg(node v) const {
+        if (virtualNoEdges_()) return 0u;
         if (deletedCount_ == 0) return g_->outdeg(v.idx);
         uint32_t c = 0;
         g_->forEachNeighbor(v.idx, [&](uint32_t, uint32_t e) {
@@ -336,6 +373,7 @@ public:
         return c;
     }
     uint32_t indeg(node v) const {
+        if (virtualNoEdges_()) return 0u;
         if (deletedCount_ == 0) return g_->indeg(v.idx);
         uint32_t c = 0;
         g_->forEachNeighbor(v.idx, [&](uint32_t, uint32_t e) {
@@ -344,8 +382,8 @@ public:
         return c;
     }
     
-    spqr_rust::RustGraph& raw() { return *g_; }
-    const spqr_rust::RustGraph& raw() const { return *g_; }
+    spqr_rust::RustGraph& raw() { return requireRaw_(); }
+    const spqr_rust::RustGraph& raw() const { return requireRaw_(); }
 };
 
 // BCTree
@@ -375,6 +413,22 @@ public:
         std::vector<edge> r; r.reserve(raw.size());
         for (auto e : raw) r.push_back(edge{e});
         return r;
+    }
+    const uint32_t* hEdgesRaw(node bNode, uint32_t* out_len) const {
+        if (out_len) *out_len = 0;
+        if (bNode.idx >= bc_->numBlocks()) return nullptr;
+        return spqr_bc_block_edges(bc_->raw(), bNode.idx, out_len);
+    }
+    uint32_t hEdgeCount(node bNode) const {
+        uint32_t len = 0;
+        (void)hEdgesRaw(bNode, &len);
+        return len;
+    }
+    template<typename F>
+    void forEachHEdge(node bNode, F&& f) const {
+        uint32_t len = 0;
+        const uint32_t* raw = hEdgesRaw(bNode, &len);
+        for (uint32_t i = 0; i < len; ++i) f(edge{raw[i]});
     }
     
     edge original(edge e) const { return e; }
@@ -412,9 +466,24 @@ class TreeGraph {
     uint32_t n_ = 0;
     std::vector<uint32_t> parents_, src_, tgt_;
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> adj_;  // adj_[v] = [(neighbor, edge_idx), ...]
+    const uint32_t* borrowedParents_ = nullptr;
+    const uint32_t* borrowedChildOffsets_ = nullptr;
+    const uint32_t* borrowedChildren_ = nullptr;
+    bool borrowedTreeView_ = false;
+
+    bool hasBorrowedTreeEdge_(uint32_t child) const {
+        if (!borrowedTreeView_ || borrowedParents_ == nullptr || child >= n_) return false;
+        const uint32_t parent = borrowedParents_[child];
+        return parent != UINT32_MAX && parent != child && parent < n_;
+    }
+
 public:
     void build(uint32_t n, const std::vector<uint32_t>& parents) {
         n_ = n; parents_ = parents;
+        borrowedParents_ = nullptr;
+        borrowedChildOffsets_ = nullptr;
+        borrowedChildren_ = nullptr;
+        borrowedTreeView_ = false;
         src_.clear(); tgt_.clear();
         adj_.assign(n, {});
         for (uint32_t i = 0; i < n; ++i) {
@@ -427,13 +496,55 @@ public:
             }
         }
     }
+
+    void borrow(uint32_t n,
+                const uint32_t* parents,
+                const uint32_t* childOffsets,
+                const uint32_t* children) {
+        n_ = n;
+        parents_.clear();
+        src_.clear();
+        tgt_.clear();
+        adj_.clear();
+        borrowedParents_ = parents;
+        borrowedChildOffsets_ = childOffsets;
+        borrowedChildren_ = children;
+        borrowedTreeView_ = parents != nullptr && childOffsets != nullptr && children != nullptr;
+        if (!borrowedTreeView_) {
+            std::vector<uint32_t> tmp;
+            if (parents != nullptr) tmp.assign(parents, parents + n);
+            build(n, tmp);
+        }
+    }
+
     uint32_t numberOfNodes() const { return n_; }
-    uint32_t numberOfEdges() const { return src_.size(); }
-    node source(edge e) const { return node{src_[e.idx]}; }
-    node target(edge e) const { return node{tgt_[e.idx]}; }
+    // When reading a borrowed tree, edge ids are child node ids and n_ covers every id
+    uint32_t numberOfEdges() const { return borrowedTreeView_ ? n_ : static_cast<uint32_t>(src_.size()); }
+    node source(edge e) const {
+        if (borrowedTreeView_) return hasBorrowedTreeEdge_(e.idx) ? node{borrowedParents_[e.idx]} : INVALID_NODE;
+        return node{src_[e.idx]};
+    }
+    node target(edge e) const {
+        if (borrowedTreeView_) return hasBorrowedTreeEdge_(e.idx) ? node{e.idx} : INVALID_NODE;
+        return node{tgt_[e.idx]};
+    }
     
     template<typename F>
     void forEachAdj(node v, F&& f) const {
+        if (borrowedTreeView_) {
+            if (v.idx >= n_) return;
+            const uint32_t parent = borrowedParents_[v.idx];
+            if (parent != UINT32_MAX && parent != v.idx && parent < n_) {
+                f(node{parent}, edge{v.idx});
+            }
+            const uint32_t begin = borrowedChildOffsets_[v.idx];
+            const uint32_t end = borrowedChildOffsets_[v.idx + 1];
+            for (uint32_t p = begin; p < end; ++p) {
+                const uint32_t child = borrowedChildren_[p];
+                if (child < n_) f(node{child}, edge{child});
+            }
+            return;
+        }
         for (auto& [neighbor, eIdx] : adj_[v.idx]) {
             f(node{neighbor}, edge{eIdx});
         }
@@ -457,16 +568,21 @@ public:
     struct EdgesRange {
         const TreeGraph* g;
         struct It {
+            const TreeGraph* g;
             uint32_t i;
+            void skip_invalid() {
+                if (g == nullptr || !g->borrowedTreeView_) return;
+                while (i < g->n_ && !g->hasBorrowedTreeEdge_(i)) ++i;
+            }
             edge operator*() const { return edge{i}; }
-            It& operator++() { ++i; return *this; }
-            It operator++(int) { It tmp = *this; ++i; return tmp; }
+            It& operator++() { ++i; skip_invalid(); return *this; }
+            It operator++(int) { It tmp = *this; ++(*this); return tmp; }
             bool operator!=(It o) const { return i != o.i; }
             bool operator==(It o) const { return i == o.i; }
         };
-        It begin() const { return {0}; }
-        It end() const { return {uint32_t(g->src_.size())}; }
-        uint32_t size() const { return g->src_.size(); }
+        It begin() const { It it{g, 0}; it.skip_invalid(); return it; }
+        It end() const { return {g, g->borrowedTreeView_ ? g->n_ : static_cast<uint32_t>(g->src_.size())}; }
+        uint32_t size() const { return g->borrowedTreeView_ ? (g->n_ == 0 ? 0u : g->n_ - 1u) : static_cast<uint32_t>(g->src_.size()); }
     };
     
     // OGDF-style member access (lazy evaluation - zero sync overhead)
@@ -513,9 +629,51 @@ public:
         }
     };
 
+    // Pointers into a flat SPQR tree held elsewhere. The caller keeps them valid while this tree lives
+    struct BorrowedFlatData {
+        uint32_t numNodes = 0;
+        uint32_t root = UINT32_MAX;
+        const uint8_t* nodeTypes = nullptr;
+        const uint32_t* nodeParents = nullptr;
+        const uint32_t* childrenOffsets = nullptr;
+        const uint32_t* children = nullptr;
+        uint32_t numChildren = 0;
+        const uint32_t* skeletonOffsets = nullptr;
+        const SkeletonEdge* skeletonEdges = nullptr;
+        uint32_t numSkeletonEdges = 0;
+        const uint32_t* skeletonNumNodes = nullptr;
+        const uint32_t* nodeMappingOffsets = nullptr;
+        const uint32_t* nodeMapping = nullptr;
+        uint32_t numNodeMapping = 0;
+        const uint32_t* edgeToTreeNode = nullptr;
+        uint32_t numEdges = 0;
+        std::shared_ptr<const void> owner;
+
+        spqr_rust::SpqrTreeFlatView view() const {
+            return spqr_rust::SpqrTreeFlatView(
+                numNodes,
+                root,
+                nodeTypes,
+                nodeParents,
+                childrenOffsets,
+                children,
+                numChildren,
+                skeletonOffsets,
+                skeletonEdges,
+                numSkeletonEdges,
+                skeletonNumNodes,
+                nodeMappingOffsets,
+                nodeMapping,
+                numNodeMapping,
+                edgeToTreeNode,
+                numEdges);
+        }
+    };
+
 private:
     std::unique_ptr<spqr_rust::RustSPQRResult> result_;
     std::unique_ptr<FlatData> ownedFlat_;
+    std::shared_ptr<const void> borrowedFlatOwner_;
     spqr_rust::SpqrTreeFlatView view_;
     std::vector<uint32_t> parents_;
     TreeGraph tree_;
@@ -549,19 +707,34 @@ private:
         for (uint32_t i = 0; i < view_.numNodes; ++i) parents_[i] = view_.nodeParents[i];
         tree_.build(view_.numNodes, parents_);
     }
-    edge findVirtual(tree_node from, tree_node to) const {
-        buildVirtualIndex_();
-        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
-        if (it == virtualIndex_.end()) return INVALID_EDGE;
-        // Return LOCAL index within the from-skeleton
-        return edge{it->second - view_.skeletonOffsets[from.idx]};
+    void borrowTreeView_() {
+        parents_.clear();
+        tree_.borrow(view_.numNodes, view_.nodeParents, view_.childrenOffsets, view_.children);
     }
-    // Return GLOBAL edge index (unique across all skeletons) for use as map key
+    edge findVirtual(tree_node from, tree_node to) const {
+        if (from.idx >= view_.numNodes) return INVALID_EDGE;
+        const uint32_t begin = view_.skeletonOffsets[from.idx];
+        const uint32_t end = view_.skeletonOffsets[from.idx + 1];
+        for (uint32_t i = begin; i < end; ++i) {
+            const auto& se = view_.skeletonEdges[i];
+            if (se.real_edge == UINT32_MAX && se.twin_tree_node == to.idx) {
+                return edge{i - begin};
+            }
+        }
+        return INVALID_EDGE;
+    }
+    // Returns the global edge id. The twin node is stored, so a lookup in this skeleton finds it
     edge findVirtualGlobal(tree_node from, tree_node to) const {
-        buildVirtualIndex_();
-        auto it = virtualIndex_.find(packTreePair_(from.idx, to.idx));
-        if (it == virtualIndex_.end()) return INVALID_EDGE;
-        return edge{it->second};
+        if (from.idx >= view_.numNodes) return INVALID_EDGE;
+        const uint32_t begin = view_.skeletonOffsets[from.idx];
+        const uint32_t end = view_.skeletonOffsets[from.idx + 1];
+        for (uint32_t i = begin; i < end; ++i) {
+            const auto& se = view_.skeletonEdges[i];
+            if (se.real_edge == UINT32_MAX && se.twin_tree_node == to.idx) {
+                return edge{i};
+            }
+        }
+        return INVALID_EDGE;
     }
 
 public:
@@ -569,9 +742,22 @@ public:
     using SkeletonEdge = ::SkeletonEdge;
     
     explicit StaticSPQRTree(const Graph& g)
-        : result_(std::make_unique<spqr_rust::RustSPQRResult>(g.raw())),
+        : StaticSPQRTree(g, false) {}
+
+    StaticSPQRTree(const Graph& g, bool graph_has_no_parallel_edges)
+        : result_(std::make_unique<spqr_rust::RustSPQRResult>(
+              g.raw(), graph_has_no_parallel_edges)),
           view_(*result_),
           gccGraph_(&g) { buildTree(); }
+
+    StaticSPQRTree(
+        const Graph& g,
+        std::unique_ptr<spqr_rust::RustSPQRResult> ownedResult)
+        : result_(std::move(ownedResult)),
+          view_(*result_),
+          gccGraph_(&g) {
+        buildTree();
+    }
 
     /**
      * Build via SP-Compress + Reconstruct
@@ -605,26 +791,41 @@ public:
         buildTree();
     }
 
+    StaticSPQRTree(BorrowedFlatData data, const Graph* gccGraph)
+        : borrowedFlatOwner_(std::move(data.owner)),
+          view_(data.view()),
+          gccGraph_(gccGraph) {
+        borrowTreeView_();
+    }
+
 private:
+    // With deleted edges, keep the first numberOfEdges() slots with ids that have no gaps,
+    // or results change. Only graphs with no deleted edges take the fast path
+    static std::vector<SpCompressInputEdge> materializeHistoricalEdges_(const Graph& g)
+    {
+        std::vector<SpCompressInputEdge> edges;
+        edges.reserve(g.numberOfEdges());
+        for (uint32_t i = 0; i < g.numberOfEdges(); ++i) {
+            edges.push_back(SpCompressInputEdge{
+                spqr_graph_edge_src(g.raw().raw(), i),
+                spqr_graph_edge_dst(g.raw().raw(), i), i});
+        }
+        return edges;
+    }
+
     static std::unique_ptr<spqr_rust::RustSPQRResult> buildViaSpCompress_(
         const Graph& g, const uint8_t* contractible, uint32_t contractible_len)
     {
-        const uint32_t n_nodes = static_cast<uint32_t>(g.numberOfNodes());
-        const uint32_t n_edges = static_cast<uint32_t>(g.numberOfEdges());
-        std::vector<SpCompressInputEdge> in_edges;
-        in_edges.reserve(n_edges);
-        for (uint32_t i = 0; i < n_edges; ++i) {
-            uint32_t u = spqr_graph_edge_src(g.raw().raw(), i);
-            uint32_t v = spqr_graph_edge_dst(g.raw().raw(), i);
-            in_edges.push_back(SpCompressInputEdge{ u, v, i });
+        if (g.numberOfEdges() != g.raw().numEdges()) {
+            auto edges = materializeHistoricalEdges_(g);
+            return std::make_unique<spqr_rust::RustSPQRResult>(
+                g.numberOfNodes(), edges.empty() ? nullptr : edges.data(),
+                static_cast<uint32_t>(edges.size()),
+                edges.empty() ? 0u : static_cast<uint32_t>(edges.size()) - 1u,
+                contractible, contractible_len);
         }
         return std::make_unique<spqr_rust::RustSPQRResult>(
-            n_nodes,
-            in_edges.empty() ? nullptr : in_edges.data(),
-            n_edges,
-            n_edges == 0 ? 0u : n_edges - 1u,
-            contractible,
-            contractible_len);
+            g.raw(), contractible, contractible_len);
     }
 
     static std::unique_ptr<spqr_rust::RustSPQRResult> buildViaSpCompress_(
@@ -634,24 +835,16 @@ private:
         SpCompressStats* out_stats,
         SpCompressTimings* out_timings)
     {
-        const uint32_t n_nodes = static_cast<uint32_t>(g.numberOfNodes());
-        const uint32_t n_edges = static_cast<uint32_t>(g.numberOfEdges());
-        std::vector<SpCompressInputEdge> in_edges;
-        in_edges.reserve(n_edges);
-        for (uint32_t i = 0; i < n_edges; ++i) {
-            const uint32_t u = spqr_graph_edge_src(g.raw().raw(), i);
-            const uint32_t v = spqr_graph_edge_dst(g.raw().raw(), i);
-            in_edges.push_back(SpCompressInputEdge{u, v, i});
+        if (g.numberOfEdges() != g.raw().numEdges()) {
+            auto edges = materializeHistoricalEdges_(g);
+            return std::make_unique<spqr_rust::RustSPQRResult>(
+                g.numberOfNodes(), edges.empty() ? nullptr : edges.data(),
+                static_cast<uint32_t>(edges.size()),
+                edges.empty() ? 0u : static_cast<uint32_t>(edges.size()) - 1u,
+                contractible, contractible_len, out_stats, out_timings);
         }
         return std::make_unique<spqr_rust::RustSPQRResult>(
-            n_nodes,
-            in_edges.empty() ? nullptr : in_edges.data(),
-            n_edges,
-            n_edges == 0 ? 0u : n_edges - 1u,
-            contractible,
-            contractible_len,
-            out_stats,
-            out_timings);
+            g.raw(), contractible, contractible_len, out_stats, out_timings);
     }
 
 public:
@@ -659,7 +852,7 @@ public:
     uint32_t numberOfNodes() const { return view_.numNodes; }
     NodeType typeOf(tree_node tn) const { return view_.nodeTypes[tn.idx] == 0 ? NodeType::SNode : view_.nodeTypes[tn.idx] == 1 ? NodeType::PNode : NodeType::RNode; }
     const TreeGraph& tree() const { return tree_; }
-    tree_node parent(tree_node tn) const { return node{parents_[tn.idx]}; }
+    tree_node parent(tree_node tn) const { return node{view_.nodeParents[tn.idx]}; }
 
 
     const spqr_rust::SpqrTreeFlatView& flatView() const { return view_; }
@@ -788,6 +981,32 @@ public:
         bool isVirtual(edge e) const { return edgeAt(e)->real_edge == UINT32_MAX; }
         tree_node twinTreeNode(edge e) const { auto* se = edgeAt(e); return se->real_edge == UINT32_MAX ? node{se->twin_tree_node} : INVALID_NODE; }
         edge realEdge(edge e) const { auto* se = edgeAt(e); return se->real_edge != UINT32_MAX ? edge{se->real_edge} : INVALID_EDGE; }
+        node source(edge e) const {
+            const auto* se = edgeAt(e);
+            uint32_t s = se->src;
+            uint32_t d = se->dst;
+            if (se->real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
+                const uint32_t mapOff = t_.view_.nodeMappingOffsets[tn_.idx];
+                const auto gSrc = t_.gccGraph_->source(edge{se->real_edge});
+                if (t_.view_.nodeMapping[mapOff + s] != gSrc.idx) {
+                    const uint32_t tmp = s; s = d; d = tmp;
+                }
+            }
+            return node{s};
+        }
+        node target(edge e) const {
+            const auto* se = edgeAt(e);
+            uint32_t s = se->src;
+            uint32_t d = se->dst;
+            if (se->real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
+                const uint32_t mapOff = t_.view_.nodeMappingOffsets[tn_.idx];
+                const auto gSrc = t_.gccGraph_->source(edge{se->real_edge});
+                if (t_.view_.nodeMapping[mapOff + s] != gSrc.idx) {
+                    const uint32_t tmp = s; s = d; d = tmp;
+                }
+            }
+            return node{d};
+        }
 
         uint32_t numberOfNodes() const {
             return t_.view_.skeletonNumNodes[tn_.idx];
@@ -1192,6 +1411,22 @@ public:
         for (auto e : raw) r.push_back(edge{e});
         return r;
     }
+    const uint32_t* hEdgesRaw(node bNode, uint32_t* out_len) const {
+        if (out_len) *out_len = 0;
+        if (bNode.idx >= bc_->numBlocks()) return nullptr;
+        return spqr_bc_block_edges(bc_->raw(), bNode.idx, out_len);
+    }
+    uint32_t hEdgeCount(node bNode) const {
+        uint32_t len = 0;
+        (void)hEdgesRaw(bNode, &len);
+        return len;
+    }
+    template<typename F>
+    void forEachHEdge(node bNode, F&& f) const {
+        uint32_t len = 0;
+        const uint32_t* raw = hEdgesRaw(bNode, &len);
+        for (uint32_t i = 0; i < len; ++i) f(edge{raw[i]});
+    }
     edge original(edge e) const { return e; }
     node repVertex(node v, node) const { return v; }
     node bcproper(node v) const { return v; }
@@ -1357,27 +1592,8 @@ private:
     static std::unique_ptr<spqr_rust::RustSPQRResult> buildViaSpCompress_(
         const Graph& g, const uint8_t* contractible, uint32_t contractible_len)
     {
-        const uint32_t n_nodes = static_cast<uint32_t>(g.numberOfNodes());
-        const uint32_t n_edges = static_cast<uint32_t>(g.numberOfEdges());
-
-        // Materialize edges into the FFI representation.
-        std::vector<SpCompressInputEdge> in_edges;
-        in_edges.reserve(n_edges);
-        for (uint32_t i = 0; i < n_edges; ++i) {
-            edge e{i};
-            // Use the raw graph to get src/dst.
-            uint32_t u = spqr_graph_edge_src(g.raw().raw(), i);
-            uint32_t v = spqr_graph_edge_dst(g.raw().raw(), i);
-            in_edges.push_back(SpCompressInputEdge{ u, v, i });
-        }
-
         return std::make_unique<spqr_rust::RustSPQRResult>(
-            n_nodes,
-            in_edges.empty() ? nullptr : in_edges.data(),
-            n_edges,
-            n_edges == 0 ? 0u : n_edges - 1u,
-            contractible,
-            contractible_len);
+            g.raw(), contractible, contractible_len);
     }
 
 public:
