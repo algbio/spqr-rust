@@ -1,6 +1,6 @@
 use crate::sp_compress::types::{
     child_as_edge, make_child_edge, make_child_macro, ChildRef, CompressionResult, CoreEdge,
-    SpNode, SpTree, SP_KIND_PARALLEL, SP_KIND_SERIES,
+    InputEdge, SpNode, SpTree, SP_KIND_PARALLEL, SP_KIND_SERIES,
 };
 use crate::{EdgeId, NodeId};
 
@@ -404,6 +404,28 @@ impl DirectEdges for IndexedEdges<'_> {
     }
 }
 
+struct BorrowedInputEdges<'a> {
+    edges: &'a [InputEdge],
+}
+
+impl DirectEdges for BorrowedInputEdges<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    fn endpoint(&self, i: usize) -> (u32, u32) {
+        let edge = self.edges[i];
+        (edge.u.0, edge.v.0)
+    }
+
+    #[inline]
+    fn original_edge_id(&self, i: usize) -> EdgeId {
+        self.edges[i].original_edge_id
+    }
+}
+
 pub(crate) fn try_compress_degree2_direct_indexed(
     n_nodes: u32,
     src: &[u32],
@@ -413,19 +435,58 @@ pub(crate) fn try_compress_degree2_direct_indexed(
     if src.len() != dst.len() {
         return None;
     }
-    let profile = std::env::var_os("BF_PROFILE_SP_COMPRESS").is_some() && src.len() > 1_000_000;
+    try_compress_degree2_direct_exact(
+        n_nodes,
+        IndexedEdges { src, dst },
+        contractible,
+        false,
+    )
+}
+
+/// Fast path that walks each degree two chain once and groups edges once.
+/// A block of only degree two nodes becomes one cycle, closed at its smallest real edge.
+pub(crate) fn try_compress_degree2_direct_input_edges(
+    n_nodes: u32,
+    input_edges: &[InputEdge],
+    contractible: &[u8],
+) -> Option<CompressionResult> {
+    let mut result = try_compress_degree2_direct_exact(
+        n_nodes,
+        BorrowedInputEdges { edges: input_edges },
+        contractible,
+        true,
+    )?;
+    // The query structure (LogicalPlan) needs the input endpoints.
+    // The later conversion moves this array without copying
+    result.tree.set_input_edges(input_edges);
+    Some(result)
+}
+
+fn try_compress_degree2_direct_exact<E: DirectEdges>(
+    n_nodes: u32,
+    input_edges: E,
+    contractible: &[u8],
+    close_degree_two_cycle: bool,
+) -> Option<CompressionResult> {
+    let profile = std::env::var_os("BF_PROFILE_SP_COMPRESS").is_some()
+        && input_edges.len() > 1_000_000;
     let profile_t0 = if profile { Some(std::time::Instant::now()) } else { None };
     if profile {
-        eprintln!("[spcompress-profile] indexed_start nodes={} edges={}", n_nodes, src.len());
+        eprintln!(
+            "[spcompress-profile] direct_exact_start nodes={} edges={}",
+            n_nodes,
+            input_edges.len(),
+        );
     }
     let n = n_nodes as usize;
     if contractible.len() < n {
         return None;
     }
     let mut degree = vec![0u32; n];
-    for i in 0..src.len() {
-        let u = src[i] as usize;
-        let v = dst[i] as usize;
+    for i in 0..input_edges.len() {
+        let (u_raw, v_raw) = input_edges.endpoint(i);
+        let u = u_raw as usize;
+        let v = v_raw as usize;
         if u >= n || v >= n {
             return None;
         }
@@ -449,6 +510,10 @@ pub(crate) fn try_compress_degree2_direct_indexed(
     let mut marked_count = 0usize;
     for v in 0..n {
         let marked = contractible[v] != 0;
+        // the mask may come from a bigger graph, so skip marked vertices with no edge in this block
+        if degree[v] == 0 {
+            continue;
+        }
         if marked {
             marked_count += 1;
         }
@@ -462,14 +527,128 @@ pub(crate) fn try_compress_degree2_direct_indexed(
             eprintln!("[spcompress-profile] verify_mask_ms={:.3}", t.elapsed().as_secs_f64() * 1000.0);
         }
     }
-    if !src.is_empty() && !has_unmarked_incident_vertex {
-        return None;
+    if input_edges.len() != 0 && !has_unmarked_incident_vertex {
+        if !close_degree_two_cycle || n < 2 {
+            return None;
+        }
+        // A block where every vertex has degree two becomes one closed S cycle
+        // Its smallest vertex is the pole, and the walk starts on its smallest real edge
+        return compress_degree2_cycle_direct(n_nodes, input_edges, &degree);
     }
     if marked_count == 0 {
-        return compress_no_contractible_direct_impl(n_nodes, IndexedEdges { src, dst });
+        return compress_no_contractible_direct_impl(n_nodes, input_edges);
     }
     // only contract vertices of degree two at the start, because doing more changes the snarls
-    try_compress_degree2_direct_impl(n_nodes, IndexedEdges { src, dst }, contractible, false)
+    try_compress_degree2_direct_impl(
+        n_nodes,
+        input_edges,
+        contractible,
+        false,
+    )
+}
+
+/// Turns one connected cycle into a single closed series group.
+fn compress_degree2_cycle_direct<E: DirectEdges>(
+    n_nodes: u32,
+    input_edges: E,
+    degree: &[u32],
+) -> Option<CompressionResult> {
+    let edge_count = input_edges.len();
+    if edge_count < 2 || edge_count > u32::MAX as usize {
+        return None;
+    }
+    let pole = degree.iter().position(|&value| value != 0)? as u32;
+    if degree.get(pole as usize).copied() != Some(2) {
+        return None;
+    }
+
+    let mut pole_edges = [usize::MAX; 2];
+    let mut pole_edge_count = 0usize;
+    let mut incidents = IncidentMap::new(n_nodes as usize, edge_count);
+    for edge in 0..edge_count {
+        let (u, v) = input_edges.endpoint(edge);
+        if u == v {
+            return None;
+        }
+        incidents.add(u, edge as u32)?;
+        incidents.add(v, edge as u32)?;
+        if u == pole || v == pole {
+            if pole_edge_count >= pole_edges.len() {
+                return None;
+            }
+            pole_edges[pole_edge_count] = edge;
+            pole_edge_count += 1;
+        }
+    }
+    if pole_edge_count != 2 || !incidents.all_touched_have_two_incidents() {
+        return None;
+    }
+    pole_edges.sort_unstable_by_key(|&edge| {
+        (input_edges.original_edge_id(edge).0, edge)
+    });
+
+    let mut children = Vec::with_capacity(edge_count);
+    let mut visited = EdgeMarks::new(edge_count);
+    let mut visited_count = 0usize;
+    let mut current = pole;
+    let mut current_edge = pole_edges[0] as u32;
+    loop {
+        let edge = current_edge as usize;
+        if edge >= edge_count || visited.contains(edge) {
+            return None;
+        }
+        visited.insert(edge);
+        visited_count += 1;
+        children.push(make_child_edge(input_edges.original_edge_id(edge)));
+
+        let (u, v) = input_edges.endpoint(edge);
+        let next = if u == current {
+            v
+        } else if v == current {
+            u
+        } else {
+            return None;
+        };
+        if next == pole {
+            break;
+        }
+        if degree.get(next as usize).copied() != Some(2) {
+            return None;
+        }
+        let next_edge = incidents.other(next, current_edge)?;
+        current = next;
+        current_edge = next_edge;
+    }
+    if visited_count != edge_count {
+        return None;
+    }
+
+    let mut tree = SpTree::default();
+    tree.stats.input_nodes = n_nodes;
+    tree.stats.input_edges = edge_count as u32;
+    let child = push_macro(
+        &mut tree,
+        SP_KIND_SERIES,
+        pole,
+        pole,
+        &children,
+    );
+    tree.core_nodes.push(NodeId(pole));
+    tree.core_edges.push(CoreEdge {
+        u: pole,
+        v: pole,
+        child,
+    });
+    tree.stats.iterations = 1;
+    tree.stats.series_reductions = (edge_count - 1) as u32;
+    tree.stats.fully_sp_reducible = 0;
+    tree.update_stats();
+
+    Some(CompressionResult {
+        tree,
+        success: true,
+        error_message: None,
+    })
 }
 
 /// Fast path for the Rust graph the C++ side already holds, so there is no second edge vector per block.
@@ -486,6 +665,9 @@ pub(crate) fn try_compress_degree2_direct_graph(
     let mut has_unmarked_incident_vertex = false;
     for (v, &marked) in contractible[..graph.num_nodes()].iter().enumerate() {
         let degree = graph.degree(NodeId(v as u32));
+        if degree == 0 {
+            continue;
+        }
         if (degree == 2) != (marked != 0) {
             return None;
         }
@@ -507,7 +689,7 @@ fn compress_degree2_direct_graph_exact(
         n_nodes,
         GraphEdges { graph },
         contractible,
-        true,
+        false,
     )?;
 
     // count one parallel reduction per merged bucket, not per removed edge
@@ -1185,11 +1367,108 @@ fn push_parallel_macro(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sp_compress::integration::{
+        build_core_spqr_parts_fast, CompressAndSpqrResult,
+    };
+    use crate::sp_compress::logical_plan::LogicalPlan;
     use crate::sp_compress::types::{child_as_macro, child_is_macro};
     use crate::sp_compress::{compress_borrowed, CompressionStats, InputEdge};
 
     fn indexed_edges(edges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
         edges.iter().copied().unzip()
+    }
+
+    fn logical_plan(n_nodes: u32, tree: SpTree) -> LogicalPlan {
+        let (core_spqr, core_node_remap, core_node_inv) =
+            build_core_spqr_parts_fast(n_nodes, &tree).expect("representable core");
+        LogicalPlan::from_result(Box::new(CompressAndSpqrResult::from_parts(
+            tree,
+            core_spqr,
+            core_node_remap,
+            core_node_inv,
+        )))
+        .expect("logical plan")
+    }
+
+    fn assert_logical_plan_equal(mut actual: LogicalPlan, mut expected: LogicalPlan) {
+        assert_eq!(actual.node_types(), expected.node_types());
+        assert_eq!(actual.node_parents(), expected.node_parents());
+        assert_eq!(actual.child_offsets(), expected.child_offsets());
+        assert_eq!(actual.children(), expected.children());
+        for node in 0..actual.node_types().len() as u32 {
+            assert!(actual.materialize_skeleton(node));
+            assert!(expected.materialize_skeleton(node));
+            assert_eq!(actual.scratch_mapping(), expected.scratch_mapping());
+            assert_eq!(actual.scratch_edges(), expected.scratch_edges());
+        }
+    }
+
+    #[test]
+    fn transient_input_cycle_matches_legacy_logical_plan() {
+        for endpoints in [
+            vec![(0, 1), (1, 0)],
+            vec![(1, 2), (0, 1), (2, 0)],
+            vec![(2, 3), (0, 1), (4, 0), (1, 2), (3, 4)],
+        ] {
+            let n_nodes = endpoints
+                .iter()
+                .flat_map(|&(u, v)| [u, v])
+                .max()
+                .unwrap()
+                + 1;
+            let edges: Vec<InputEdge> = endpoints
+                .into_iter()
+                .enumerate()
+                .map(|(edge, (u, v))| InputEdge {
+                    u: NodeId(u),
+                    v: NodeId(v),
+                    original_edge_id: EdgeId(edge as u32),
+                })
+                .collect();
+            let contractible = vec![1u8; n_nodes as usize];
+            let direct = try_compress_degree2_direct_input_edges(
+                n_nodes,
+                &edges,
+                &contractible,
+            )
+            .expect("cycle direct path");
+            let legacy = compress_borrowed(n_nodes, &edges, &contractible);
+            assert!(legacy.success);
+            assert_logical_plan_equal(
+                logical_plan(n_nodes, direct.tree),
+                logical_plan(n_nodes, legacy.tree),
+            );
+        }
+    }
+
+    #[test]
+    fn transient_input_rigid_core_matches_legacy_logical_plan() {
+        let endpoints = [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (2, 3),
+        ];
+        let edges: Vec<InputEdge> = endpoints
+            .into_iter()
+            .enumerate()
+            .map(|(edge, (u, v))| InputEdge {
+                u: NodeId(u),
+                v: NodeId(v),
+                original_edge_id: EdgeId(edge as u32),
+            })
+            .collect();
+        let contractible = [0u8; 4];
+        let direct = try_compress_degree2_direct_input_edges(4, &edges, &contractible)
+            .expect("rigid direct path");
+        let legacy = compress_borrowed(4, &edges, &contractible);
+        assert!(legacy.success);
+        assert_logical_plan_equal(
+            logical_plan(4, direct.tree),
+            logical_plan(4, legacy.tree),
+        );
     }
 
     #[test]

@@ -1414,6 +1414,39 @@ pub unsafe extern "C" fn spqr_payload_tree_node_mapping_u40(
     true
 }
 
+/// Frees one copied tree column, picked by id (0 types, 1 parents, 2 and 3 children, 4 and 5 skeletons,
+/// 6 and 7 node mapping, 8 skeleton sizes, 9 edge to tree node, 10 min real per node, 11 self loops).
+#[no_mangle]
+pub unsafe extern "C" fn spqr_result_release_tree_column_u64(
+    result: *mut SpqrResult64,
+    column: u32,
+) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    let owner = &mut *result;
+    let tree = &mut owner.inner.tree;
+    match column {
+        0 => drop(std::mem::take(&mut tree.node_types)),
+        1 => drop(std::mem::take(&mut tree.node_parents)),
+        2 => drop(std::mem::take(&mut tree.children_offsets)),
+        3 => drop(std::mem::take(&mut tree.children)),
+        4 => drop(std::mem::take(&mut tree.skeleton_offsets)),
+        5 => drop(std::mem::take(&mut tree.skeleton_edges)),
+        6 => drop(std::mem::take(&mut tree.node_mapping_offsets)),
+        7 => drop(std::mem::take(&mut tree.node_mapping)),
+        8 => drop(std::mem::take(&mut tree.skeleton_num_nodes)),
+        9 => drop(std::mem::take(&mut tree.edge_to_tree_node)),
+        10 => drop(std::mem::take(&mut tree.min_real_per_node)),
+        11 => {
+            drop(std::mem::take(&mut owner.inner.self_loops));
+            drop(std::mem::take(&mut owner.self_loops_u64));
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn spqr_result_free_u64(result: *mut SpqrResult64) {
     if !result.is_null() {
@@ -2405,7 +2438,10 @@ pub const SPQR_NODE_TYPE_R: u8 = 2;
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_build(graph: *const Graph) -> *mut SpqrResult {
-    Box::into_raw(Box::new(build_spqr(&*graph)))
+    let observed_spqr = crate::sp_compress::ffi::observation_start();
+    let result = build_spqr(&*graph);
+    crate::sp_compress::ffi::observation_spqr_end(observed_spqr, true);
+    Box::into_raw(Box::new(result))
 }
 
 #[no_mangle]
@@ -2413,11 +2449,13 @@ pub unsafe extern "C" fn spqr_build_no_multi_edges(graph: *const Graph) -> *mut 
     if graph.is_null() {
         return ptr::null_mut();
     }
+    let observed_spqr = crate::sp_compress::ffi::observation_start();
     let Ok(result) = catch_unwind(AssertUnwindSafe(|| {
         crate::build_spqr_raw_no_multi_edges(&*graph)
     })) else {
         return ptr::null_mut();
     };
+    crate::sp_compress::ffi::observation_spqr_end(observed_spqr, true);
     Box::into_raw(Box::new(result))
 }
 

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <functional>
+#include <cstring>
 
 namespace spqr_rust {
 
@@ -425,6 +426,28 @@ struct TwinPoleValidationScratch {
 
 class SpqrTreeFlatView {
 public:
+    const void* indexedSkeletonEdges = nullptr;
+    SkeletonEdge (*readSkeletonEdge)(const void*, uint32_t) = nullptr;
+    // Fixed size edge records with source, target, edge data, virtual id and twin index.
+    // Inline reads skip the callback when only one field is needed
+    const uint8_t* packedSkeletonEdges = nullptr;
+    bool hasSkeletonEdges() const noexcept {
+        return skeletonEdges != nullptr || packedSkeletonEdges != nullptr ||
+               (indexedSkeletonEdges && readSkeletonEdge);
+    }
+    SkeletonEdge skeletonEdge(uint32_t index) const {
+        if (index >= numSkeletonEdges || !hasSkeletonEdges())
+            throw std::out_of_range("SPQR indexed skeleton edge");
+        if (skeletonEdges) return skeletonEdges[index];
+        if (packedSkeletonEdges) {
+            uint32_t words[5];
+            std::memcpy(words, packedSkeletonEdges + uint64_t{index} * 20u, sizeof(words));
+            const uint32_t virtualMask = 0u - (words[2] >> 31u);
+            return {words[0], words[1], words[2] | virtualMask, words[3],
+                    (words[2] & 0x7fffffffu) | ~virtualMask, words[4]};
+        }
+        return readSkeletonEdge(indexedSkeletonEdges, index);
+    }
     SpqrTreeFlatView()
         : numNodes(0),
           root(INVALID_TREE_NODE),
@@ -539,7 +562,7 @@ public:
     template<class Callback>
     uint32_t forEachTreeEdgeTwinPoles(
         TwinPoleValidationScratch& scratch, Callback&& callback) const {
-        if (numSkeletonEdges != 0 && skeletonEdges == nullptr) {
+        if (numSkeletonEdges != 0 && !hasSkeletonEdges()) {
             throw std::runtime_error(
                 "SPQR flat twin-pole view is missing required payload columns");
         }
@@ -547,7 +570,7 @@ public:
             forEachTreeEdgeTwinPolesFromAccessor(
                 scratch,
                 [&](uint32_t index) {
-                    const SkeletonEdge& edge = skeletonEdges[index];
+                    const SkeletonEdge edge = skeletonEdge(index);
                     return TwinPoleEdge{
                         edge.src, edge.dst, edge.real_edge, edge.virtual_id,
                         edge.twin_tree_node, edge.twin_edge_idx};

@@ -13,6 +13,8 @@ extern "C" {
 
 typedef struct SpCompressHandle SpCompressHandle;
 typedef struct SpCompressLogicalPlan SpCompressLogicalPlan;
+typedef struct SpCompressLogicalReader SpCompressLogicalReader;
+typedef struct SpCompressNativeRigidReader SpCompressNativeRigidReader;
 typedef struct SpCompressSeparatorFactors SpCompressSeparatorFactors;
 
 typedef struct {
@@ -73,6 +75,47 @@ typedef struct {
     uint32_t v;
     SpCompressChildRef child;
 } SpCompressCoreEdge;
+
+/* Exact physical v4 snapshot records. The high bit of a packed child is the
+ * macro tag; the remaining 31 bits are the edge/macro id. */
+typedef struct {
+    uint8_t  kind;
+    uint8_t  _pad[3];
+    uint32_t left;
+    uint32_t right;
+    uint32_t children_offset;
+    uint32_t children_count;
+} SpCompressPackedNode;
+
+typedef struct {
+    uint32_t kind_left;
+    uint32_t right;
+    uint32_t children_offset;
+    uint32_t children_count;
+} SpCompressPackedNode16;
+
+typedef uint32_t SpCompressPackedChildRef;
+
+typedef struct {
+    uint32_t u;
+    uint32_t v;
+    SpCompressPackedChildRef child;
+} SpCompressPackedCoreEdge;
+
+/* payload is a real edge when bit 31 is clear, otherwise it is the tagged
+ * twin tree node. virtual_id remains explicit and aux is the twin local edge. */
+typedef struct {
+    uint32_t source;
+    uint32_t target;
+    uint32_t payload;
+    uint32_t virtual_id;
+    uint32_t aux;
+} SpCompressPackedSkeletonEdge;
+
+typedef struct {
+    uint64_t low;
+    uint64_t high;
+} SpCompressPackedSkeletonEdge16;
 
 typedef struct {
     uint8_t  kind;
@@ -141,6 +184,51 @@ typedef struct {
     SpCompressStats stats;
 } SpCompressTreeView;
 
+/* Immutable query view. All pointers borrow the logical plan; no widening,
+ * snapshot, materialization or allocation occurs. packed=0: wide columns;
+ * packed=1: u31 payload/tag words; packed=2: full-u32 payloads, with one tag
+ * bitmap immediately after children[N] and core_edges[N] respectively.
+ * Both compact layouts use 20-byte nodes and 12-byte core-edge records.
+ * Counts exclude the trailing ceil(N/32) uint32_t bitmap words. */
+typedef struct {
+    SpCompressTreeView tree;
+    const SpCompressPackedNode* packed_macros;
+    const SpCompressPackedChildRef* packed_children;
+    const SpCompressPackedCoreEdge* packed_core_edges;
+    const SpqrTree* core_spqr;
+    uint32_t packed;
+} SpCompressNativeMacroView;
+
+/* Decode a single value; never widen or duplicate an owning column. A null
+ * bitmap selects the historical u31 representation. */
+static inline SpCompressChildRef sp_compress_unpack_native_child(
+    uint32_t payload, const uint32_t* macro_bits, SpCompressSize index)
+{
+    if (macro_bits != NULL)
+        return (SpCompressChildRef)payload |
+            (((macro_bits[index / 32] >> (index % 32)) & 1u) ? SP_COMPRESS_TAG_BIT : 0);
+    return (SpCompressChildRef)(payload & UINT32_C(0x7fffffff)) |
+        ((payload & UINT32_C(0x80000000)) ? SP_COMPRESS_TAG_BIT : 0);
+}
+
+static inline const uint32_t* sp_compress_native_child_macro_bits(
+    const SpCompressNativeMacroView* view)
+{
+    return view->packed == 2 ? view->packed_children + view->tree.children_len : NULL;
+}
+
+static inline const uint32_t* sp_compress_native_core_macro_bits(
+    const SpCompressNativeMacroView* view)
+{
+    return view->packed == 2
+        ? (const uint32_t*)view->packed_core_edges + 3 * view->tree.core_edges_len : NULL;
+}
+
+bool sp_compress_logical_plan_native_macro_view_ffi(
+    const SpCompressLogicalPlan* plan, SpCompressNativeMacroView* out);
+bool sp_compress_logical_macro_p_owners_ffi(
+    const SpCompressLogicalPlan* plan, uint32_t* out, uint32_t len);
+
 
 typedef struct {
     uint64_t input_nodes;
@@ -202,6 +290,11 @@ typedef struct {
 
     const uint32_t* skeleton_num_nodes_ptr;
     uint32_t skeleton_num_nodes_len;
+
+    const SpCompressPackedSkeletonEdge* packed_skeleton_edges_ptr;
+    uint32_t packed_skeleton_edges_u31;
+    const SpCompressPackedSkeletonEdge16* packed_skeleton_edges16_ptr;
+    uint32_t packed_skeleton_edges_u22_26;
 } SpCompressCoreSpqrSnapshot;
 
 typedef struct {
@@ -225,6 +318,13 @@ typedef struct {
     const SpCompressCoreSpqrSnapshot* core_spqr;
     const uint32_t* core_node_inv_ptr;
     uint32_t core_node_inv_len;
+
+    const SpCompressPackedNode* packed_macros_ptr;
+    const SpCompressPackedNode16* packed_macros16_ptr;
+    const SpCompressPackedChildRef* packed_children_ptr;
+    const SpCompressPackedCoreEdge* packed_core_edges_ptr;
+    uint32_t packed_sp_reduction_u31;
+    uint32_t packed_sp_reduction_node_kind_bit;
 } SpCompressSnapshotView;
 
 typedef struct {
@@ -232,6 +332,7 @@ typedef struct {
     uint32_t target;
     uint32_t real_edge;
     uint32_t neighbor_tree_node;
+    uint32_t neighbor_edge_index;
 } SpCompressLogicalSkeletonEdge;
 
 typedef struct {
@@ -255,7 +356,59 @@ typedef struct {
     uint32_t edges_len;
 } SpCompressLogicalSkeletonView;
 
+typedef struct {
+    uint32_t node_count;
+    const uint32_t* mapping_ptr;
+    uint32_t edge_count;
+} SpCompressNativeRigidView;
+
+typedef struct {
+    uint32_t source;
+    uint32_t target;
+    uint32_t real_edge;
+    uint32_t virtual_id;
+    uint32_t twin_tree_node;
+    uint32_t twin_edge_index;
+} SpCompressNativeRigidEdge;
+
+/* The prepared parent plan must outlive this immutable view. Native wide R
+ * nodes only; NULL selects the existing materializing fallback. No skeleton
+ * edge array is allocated. Concurrent reads require no mutable scratch. */
+SpCompressNativeRigidReader* sp_compress_native_rigid_reader_create_ffi(
+    const SpCompressLogicalPlan* plan, uint32_t tree_node);
+SpCompressNativeRigidView sp_compress_native_rigid_reader_view_ffi(
+    const SpCompressNativeRigidReader* reader);
+bool sp_compress_native_rigid_reader_edge_ffi(
+    const SpCompressNativeRigidReader* reader, uint32_t index,
+    SpCompressNativeRigidEdge* output);
+void sp_compress_native_rigid_reader_free_ffi(SpCompressNativeRigidReader* reader);
+
 SpCompressHandle* sp_compress_ffi(
+    uint32_t n_nodes,
+    const SpCompressInputEdge* edges_ptr,
+    uint32_t edges_len,
+    uint32_t max_original_edge_id,
+    const uint8_t* contractible_ptr,
+    uint32_t contractible_len,
+    uint8_t build_core_spqr
+);
+
+/* Thread-local stats observer; no handle/data format changes. End also cancels
+ * when out is null. Begin returns zero for an invalid nested observation. */
+typedef struct {
+    uint64_t compression_ns;
+    uint64_t spqr_ns;
+    uint64_t compression_calls;
+    uint64_t spqr_phases;
+    uint64_t spqr_kernel_calls;
+} SpCompressObservation;
+uint8_t sp_compress_observation_begin(void);
+uint8_t sp_compress_observation_end(SpCompressObservation* out);
+
+/* Exact direct reducer for block-local input edges. Returns the same retained
+ * handle contract as sp_compress_ffi(), but skips the generic iterative
+ * reducer. It fails closed if the direct reducer cannot prove the input. */
+SpCompressHandle* sp_compress_direct_input_edges_ffi(
     uint32_t n_nodes,
     const SpCompressInputEdge* edges_ptr,
     uint32_t edges_len,
@@ -324,6 +477,13 @@ SpCompressLogicalPlan* sp_compress_handle_into_logical_plan_ffi(
     SpCompressHandle* handle
 );
 
+/* Consume a reduction into a query plan that may expose packed=2 full-u32
+ * columns. Only clients implementing the bitmap view opt in through here;
+ * the original constructor and persisted snapshot layouts remain unchanged. */
+SpCompressLogicalPlan* sp_compress_handle_into_packed_wide_logical_plan_ffi(
+    SpCompressHandle* handle
+);
+
 /* Transient-only compact route: build the owning logical plan directly from
  * the u32 reduction without allocating a widened macro/core tree. Returns
  * null when child IDs exceed the compact tag domain; there is no fallback. */
@@ -356,7 +516,69 @@ sp_compress_logical_plan_materialize_skeleton_ffi(
     uint32_t tree_node
 );
 
+/* Prepare once before reader threads start. Returns false for a null/invalid
+ * plan. Keep the plan alive and do not mutate it (including via the legacy
+ * materializer above), prepare it again, or free it until all readers join. */
+bool sp_compress_logical_plan_prepare_readers_ffi(SpCompressLogicalPlan* handle);
+/* Exclusive consuming-query transition, before any reader preparation. Drops
+ * only the raw kernel's edge-owner lookup and returns released column bytes.
+ * Logical query ownership remains available; complete raw-kernel export is
+ * no longer permitted. Caller must guarantee exclusive ownership; prepared
+ * plans are left unchanged. */
+uint64_t sp_compress_logical_plan_release_core_owner_index_ffi(SpCompressLogicalPlan* handle);
+/* Prepared parent local-edge indices, or reciprocal indices in the parent.
+ * Borrowed until plan destruction; null/length=0 before preparation. */
+const uint32_t* sp_compress_logical_plan_parent_edges_ffi(
+    const SpCompressLogicalPlan* handle, bool reciprocal, uint32_t* length);
+/* Allocation-free S3 leaf recipe: cycle vertices[3], real input edges[2],
+ * virtual neighbor and reciprocal edge. Requires a prepared immutable plan.
+ * output points to seven u32s; unchanged on false (including non-S3 nodes). */
+bool sp_compress_logical_leaf_triangle_ffi(
+    const SpCompressLogicalPlan* handle, uint32_t tree_node, uint32_t* output);
+/* Two sorted block-local poles of a P, without decoding its edges.
+ * output points to two u32s and is unchanged on false. */
+bool sp_compress_logical_parallel_poles_ffi(
+    const SpCompressLogicalPlan* handle, uint32_t tree_node, uint32_t* output);
+/* Eight-word three-edge P recipe: poles[2], then (neighbor,twin-or-real-id)
+ * for each edge. neighbor=UINT32_MAX denotes a real edge. No scratch.
+ * Returns 0 unsupported/unchanged, else parent edge index+1 (4 for root). */
+uint8_t sp_compress_logical_parallel_three_ffi(
+    const SpCompressLogicalPlan* handle, uint32_t tree_node, uint32_t* output);
+/* For each input edge: do its two endpoints co-occur in any S skeleton?
+ * Immutable structural flags, prepared with twins; no topology result masks. */
+const uint8_t* sp_compress_logical_real_edge_s_memberships_ffi(
+    const SpCompressLogicalPlan* handle, uint32_t* length);
+
+/* Each reader owns only three reusable scratch vectors, not a plan copy.
+ * Distinct readers may concurrently read the same prepared immutable plan.
+ * A reader must have exactly one caller at a time. */
+SpCompressLogicalReader* sp_compress_logical_reader_create_ffi(void);
+
+/* Returns an empty view on null arguments, an unprepared plan, or an invalid
+ * node. Pointers belong to this reader and remain valid until its next
+ * materialization (including a failed call) or its destruction; other readers
+ * never invalidate them. The plan must outlive all calls and remain immutable
+ * until reader threads join. */
+SpCompressLogicalSkeletonView
+sp_compress_logical_reader_materialize_skeleton_ffi(
+    const SpCompressLogicalPlan* handle,
+    SpCompressLogicalReader* reader,
+    uint32_t tree_node
+);
+
+/* Query-only cycle-local vertex order, canonical edge/twin indices unchanged.
+ * Empty view on unsupported shapes. Invalidates previous reader views even
+ * on fallback. Never use this entry point as the canonical disk serializer. */
+SpCompressLogicalSkeletonView sp_compress_logical_reader_series_cycle_ffi(
+    const SpCompressLogicalPlan* handle, SpCompressLogicalReader* reader,
+    uint32_t tree_node);
+
+/* No call on this reader may be in flight when it is freed. */
+void sp_compress_logical_reader_free_ffi(SpCompressLogicalReader* reader);
+
 void sp_compress_logical_plan_free(SpCompressLogicalPlan* handle);
+/* Requested heap bytes retained by a transient plan; representation choice only. */
+uint64_t sp_compress_logical_plan_heap_bytes(const SpCompressLogicalPlan* handle);
 
 void sp_compress_free(SpCompressHandle* handle);
 
@@ -522,6 +744,28 @@ SpCompressHandle* sp_compress_indexed_ffi_u64(
     const uint8_t* contractible_ptr,
     uint64_t contractible_len,
     uint8_t build_core_spqr);
+
+/* Query-only edge64 bridge. Consumes handle on every return path, including
+ * rejection. Source rows have dense u64 edge IDs in array order; arrays are
+ * borrowed synchronously. The result owns an expanded u64 SPQR tree. This is
+ * deliberately distinct from the compact u32 logical-plan ABI. */
+struct SpqrResult64* sp_compress_handle_reconstruct_indexed_ffi_u64(
+    SpCompressHandle* handle,
+    const uint64_t* src_ptr,
+    const uint64_t* dst_ptr,
+    uint64_t edges_len);
+
+/* Same development in two calls so the caller can free its own source rows
+ * before reconstruction: attach copies/validates the rows into the handle
+ * (handle NOT consumed; false on any rejection), reconstruct_attached then
+ * consumes the handle exactly like the one-call variant above. */
+bool sp_compress_handle_attach_endpoints_ffi_u64(
+    SpCompressHandle* handle,
+    const uint64_t* src_ptr,
+    const uint64_t* dst_ptr,
+    uint64_t edges_len);
+struct SpqrResult64* sp_compress_handle_reconstruct_attached_ffi_u64(
+    SpCompressHandle* handle);
 
 SpCompressHandle* sp_compress_indexed_ffi_u40(
     uint64_t n_nodes,

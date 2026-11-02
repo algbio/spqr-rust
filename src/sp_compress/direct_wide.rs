@@ -1020,4 +1020,35 @@ mod tests {
     fn sparse_incidents_keep_both_edges() {
         check_other(IncidentMap::new(10_000, 2), 9_000, 0, 1);
     }
+
+    #[test]
+    fn edge64_d01_leaf_ids_survive_direct_reduction_without_large_allocation() {
+        use super::*;
+        struct Shifted { first: u64 }
+        impl DirectEdges for Shifted {
+            fn len(&self) -> usize { 7 }
+            fn endpoint(&self, i: usize) -> Option<(u64,u64)> {
+                [(0,4),(4,1),(0,2),(0,3),(1,2),(1,3),(2,3)].get(i).copied()
+            }
+            fn original_edge_id(&self, i: usize) -> EdgeId { EdgeId(self.first+i as u64) }
+        }
+        // test both sides of 2^32 with seven rows, not billions of fake edges
+        for first in [u32::MAX as u64-3, u32::MAX as u64+1, 4_512_088_220-7] {
+            let result=try_compress_degree2_direct_impl(5,Shifted{first},&[0,0,0,0,1]).unwrap();
+            assert_eq!(result.tree.stats.input_edges,7);
+            assert_eq!(result.tree.stats.core_edges_count,6);
+            assert_eq!(result.tree.stats.series_reductions,1);
+            let mut observed=Vec::new();
+            for edge in &result.tree.core_edges {
+                result.tree.for_each_original_edge(edge.child,&mut |id|observed.push(id.0));
+            }
+            observed.sort_unstable();
+            assert_eq!(observed,(first..first+7).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn edge64_d01_incident_xors_cross_u32_without_truncation() {
+        check_other(IncidentMap::new(8,4_512_088_220usize),3,u32::MAX as u64,4_512_088_219);
+    }
 }

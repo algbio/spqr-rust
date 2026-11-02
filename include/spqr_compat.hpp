@@ -631,6 +631,9 @@ public:
         uint32_t numChildren = 0;
         const uint32_t* skeletonOffsets = nullptr;
         const SkeletonEdge* skeletonEdges = nullptr;
+        const void* indexedSkeletonEdges = nullptr;
+        SkeletonEdge (*readSkeletonEdge)(const void*, uint32_t) = nullptr;
+        const uint8_t* packedSkeletonEdges = nullptr;
         uint32_t numSkeletonEdges = 0;
         const uint32_t* skeletonNumNodes = nullptr;
         const uint32_t* nodeMappingOffsets = nullptr;
@@ -684,7 +687,7 @@ private:
             uint32_t s = view_.skeletonOffsets[tn];
             uint32_t e = view_.skeletonOffsets[tn + 1];
             for (uint32_t i = s; i < e; ++i) {
-                const auto& se = view_.skeletonEdges[i];
+                const auto& se = view_.skeletonEdge(i);
                 if (se.real_edge == UINT32_MAX) {
                     virtualIndex_.emplace(packTreePair_(tn, se.twin_tree_node), i);
                 }
@@ -707,7 +710,7 @@ private:
         const uint32_t begin = view_.skeletonOffsets[from.idx];
         const uint32_t end = view_.skeletonOffsets[from.idx + 1];
         for (uint32_t i = begin; i < end; ++i) {
-            const auto& se = view_.skeletonEdges[i];
+            const auto& se = view_.skeletonEdge(i);
             if (se.real_edge == UINT32_MAX && se.twin_tree_node == to.idx) {
                 return edge{i - begin};
             }
@@ -721,7 +724,7 @@ private:
         const uint32_t begin = view_.skeletonOffsets[from.idx];
         const uint32_t end = view_.skeletonOffsets[from.idx + 1];
         for (uint32_t i = begin; i < end; ++i) {
-            const auto& se = view_.skeletonEdges[i];
+            const auto& se = view_.skeletonEdge(i);
             if (se.real_edge == UINT32_MAX && se.twin_tree_node == to.idx) {
                 return edge{i};
             }
@@ -787,6 +790,9 @@ public:
         : borrowedFlatOwner_(std::move(data.owner)),
           view_(data.view()),
           gccGraph_(gccGraph) {
+        view_.indexedSkeletonEdges = data.indexedSkeletonEdges;
+        view_.readSkeletonEdge = data.readSkeletonEdge;
+        view_.packedSkeletonEdges = data.packedSkeletonEdges;
         borrowTreeView_();
     }
 
@@ -863,7 +869,7 @@ public:
         mutable bool adjBuilt_ = false;
 
         std::pair<uint32_t, uint32_t> orientedEndpoints_(uint32_t skelIdx) const {
-            const auto& se = view_.skeletonEdges[skelIdx];
+            const auto& se = view_.skeletonEdge(skelIdx);
             if (se.real_edge == UINT32_MAX || gccGraph_ == nullptr)
                 return {se.src, se.dst};
             auto gSrc = gccGraph_->source(::spqr::edge{se.real_edge});
@@ -964,22 +970,22 @@ public:
     class Skeleton {
         const StaticSPQRTree& t_; tree_node tn_; mutable std::unique_ptr<SkeletonGraph> g_;
 
-        const SkeletonEdge* edgeAt(edge e) const { return &t_.view_.skeletonEdges[e.idx]; }
+        SkeletonEdge edgeAt(edge e) const { return t_.view_.skeletonEdge(e.idx); }
     public:
         Skeleton(const StaticSPQRTree& t, tree_node tn) : t_(t), tn_(tn) {}
         const SkeletonGraph& getGraph() const { if (!g_) g_ = std::make_unique<SkeletonGraph>(t_.view_, tn_, t_.gccGraph_); return *g_; }
         node original(node local) const { return node{t_.view_.nodeMapping[t_.view_.nodeMappingOffsets[tn_.idx] + local.idx]}; }
         // all edge methods take global edge ids
-        bool isVirtual(edge e) const { return edgeAt(e)->real_edge == UINT32_MAX; }
-        tree_node twinTreeNode(edge e) const { auto* se = edgeAt(e); return se->real_edge == UINT32_MAX ? node{se->twin_tree_node} : INVALID_NODE; }
-        edge realEdge(edge e) const { auto* se = edgeAt(e); return se->real_edge != UINT32_MAX ? edge{se->real_edge} : INVALID_EDGE; }
+        bool isVirtual(edge e) const { return edgeAt(e).real_edge == UINT32_MAX; }
+        tree_node twinTreeNode(edge e) const { auto se = edgeAt(e); return se.real_edge == UINT32_MAX ? node{se.twin_tree_node} : INVALID_NODE; }
+        edge realEdge(edge e) const { auto se = edgeAt(e); return se.real_edge != UINT32_MAX ? edge{se.real_edge} : INVALID_EDGE; }
         node source(edge e) const {
-            const auto* se = edgeAt(e);
-            uint32_t s = se->src;
-            uint32_t d = se->dst;
-            if (se->real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
+            const auto se = edgeAt(e);
+            uint32_t s = se.src;
+            uint32_t d = se.dst;
+            if (se.real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
                 const uint32_t mapOff = t_.view_.nodeMappingOffsets[tn_.idx];
-                const auto gSrc = t_.gccGraph_->source(edge{se->real_edge});
+                const auto gSrc = t_.gccGraph_->source(edge{se.real_edge});
                 if (t_.view_.nodeMapping[mapOff + s] != gSrc.idx) {
                     const uint32_t tmp = s; s = d; d = tmp;
                 }
@@ -987,12 +993,12 @@ public:
             return node{s};
         }
         node target(edge e) const {
-            const auto* se = edgeAt(e);
-            uint32_t s = se->src;
-            uint32_t d = se->dst;
-            if (se->real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
+            const auto se = edgeAt(e);
+            uint32_t s = se.src;
+            uint32_t d = se.dst;
+            if (se.real_edge != UINT32_MAX && t_.gccGraph_ != nullptr) {
                 const uint32_t mapOff = t_.view_.nodeMappingOffsets[tn_.idx];
-                const auto gSrc = t_.gccGraph_->source(edge{se->real_edge});
+                const auto gSrc = t_.gccGraph_->source(edge{se.real_edge});
                 if (t_.view_.nodeMapping[mapOff + s] != gSrc.idx) {
                     const uint32_t tmp = s; s = d; d = tmp;
                 }
@@ -1015,7 +1021,7 @@ public:
             const uint32_t mapOff = view.nodeMappingOffsets[tn_.idx];
             const Graph* gccGraph = t_.gccGraph_;
             for (uint32_t i = off; i < end; ++i) {
-                const auto& se = view.skeletonEdges[i];
+                const auto& se = view.skeletonEdge(i);
                 uint32_t s = se.src, d = se.dst;
                 if (se.real_edge != UINT32_MAX && gccGraph != nullptr) {
                     auto gSrc = gccGraph->source(edge{se.real_edge});
@@ -1530,7 +1536,7 @@ class StaticSPQRTree {
             uint32_t s = view_.skeletonOffsets[tn];
             uint32_t e = view_.skeletonOffsets[tn + 1];
             for (uint32_t i = s; i < e; ++i) {
-                const auto& se = view_.skeletonEdges[i];
+                const auto& se = view_.skeletonEdge(i);
                 if (se.real_edge == UINT32_MAX) {
                     virtualIndex_.emplace(packTreePair_(tn, se.twin_tree_node), i);
                 }
@@ -1609,7 +1615,7 @@ public:
             const uint32_t n = nNodes_;
             adjStart_.assign(n + 1, 0);
             for (uint32_t i = edgeOff_; i < edgeEnd_; ++i) {
-                const auto& se = view_.skeletonEdges[i];
+                const auto& se = view_.skeletonEdge(i);
                 ++adjStart_[se.src + 1];
                 if (se.dst != se.src) ++adjStart_[se.dst + 1];
             }
@@ -1620,7 +1626,7 @@ public:
             adjNeighbors_.assign(total, 0);
             std::vector<uint32_t> cursor(adjStart_.begin(), adjStart_.begin() + n);
             for (uint32_t i = edgeOff_; i < edgeEnd_; ++i) {
-                const auto& se = view_.skeletonEdges[i];
+                const auto& se = view_.skeletonEdge(i);
                 uint32_t ps = cursor[se.src]++;
                 adjEdges_[ps] = i;
                 adjNeighbors_[ps] = se.dst;
@@ -1642,8 +1648,8 @@ public:
         
         uint32_t numberOfNodes() const { return nNodes_; }
         uint32_t numberOfEdges() const { return edgeEnd_ - edgeOff_; }
-        node source(edge e) const { return node{view_.skeletonEdges[e.idx].src}; }
-        node target(edge e) const { return node{view_.skeletonEdges[e.idx].dst}; }
+        node source(edge e) const { return node{view_.skeletonEdge(e.idx).src}; }
+        node target(edge e) const { return node{view_.skeletonEdge(e.idx).dst}; }
         node firstNode() const { return nNodes_ > 0 ? node{0u} : node{}; }
         
         // O(deg(v)) after one build on the first call
@@ -1689,14 +1695,14 @@ public:
 
     class Skeleton {
         const StaticSPQRTree& t_; tree_node tn_; mutable std::unique_ptr<SkeletonGraph> g_;
-        const SkeletonEdge* edgeAt(edge e) const { return &t_.view_.skeletonEdges[e.idx]; }
+        SkeletonEdge edgeAt(edge e) const { return t_.view_.skeletonEdge(e.idx); }
     public:
         Skeleton(const StaticSPQRTree& t, tree_node tn) : t_(t), tn_(tn) {}
         const SkeletonGraph& getGraph() const { if (!g_) g_ = std::make_unique<SkeletonGraph>(t_.view_, tn_); return *g_; }
         node original(node local) const { return node{t_.view_.nodeMapping[t_.view_.nodeMappingOffsets[tn_.idx] + local.idx]}; }
-        bool isVirtual(edge e) const { return edgeAt(e)->real_edge == UINT32_MAX; }
-        tree_node twinTreeNode(edge e) const { auto* se = edgeAt(e); return se->real_edge == UINT32_MAX ? node{se->twin_tree_node} : INVALID_NODE; }
-        edge realEdge(edge e) const { auto* se = edgeAt(e); return se->real_edge != UINT32_MAX ? edge{se->real_edge} : INVALID_EDGE; }
+        bool isVirtual(edge e) const { return edgeAt(e).real_edge == UINT32_MAX; }
+        tree_node twinTreeNode(edge e) const { auto se = edgeAt(e); return se.real_edge == UINT32_MAX ? node{se.twin_tree_node} : INVALID_NODE; }
+        edge realEdge(edge e) const { auto se = edgeAt(e); return se.real_edge != UINT32_MAX ? edge{se.real_edge} : INVALID_EDGE; }
 
         // no allocation. Edges keep their direction, like in SkeletonGraph
         uint32_t numberOfNodes() const {
@@ -1712,7 +1718,7 @@ public:
             const uint32_t off = view.skeletonOffsets[tn_.idx];
             const uint32_t end = view.skeletonOffsets[tn_.idx + 1];
             for (uint32_t i = off; i < end; ++i) {
-                const auto& se = view.skeletonEdges[i];
+                const auto& se = view.skeletonEdge(i);
                 f(edge{i}, node{se.src}, node{se.dst});
             }
         }

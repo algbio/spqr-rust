@@ -1,11 +1,16 @@
 pub mod adj;
 pub mod arena;
 pub mod direct;
+pub(crate) mod direct_compact_query;
 pub(crate) mod direct_wide;
 #[allow(unsafe_code)]
 pub mod ffi;
 pub mod integration;
 pub mod iso;
+pub mod logical_plan;
+pub mod logical_plan64;
+#[allow(unsafe_code)]
+pub mod ffi_logical64;
 pub mod pmap;
 pub(crate) mod pmap32;
 pub mod reconstruct;

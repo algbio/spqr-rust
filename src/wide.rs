@@ -3694,6 +3694,36 @@ pub(crate) fn build_spqr_raw(graph: &Graph) -> SpqrResult {
     SpqrResult { tree, self_loops }
 }
 
+/// Builds the core SPQR tree on the unchanged input edges, keeping edge ids and their order.
+pub(crate) fn build_spqr_raw_core_releasing(
+    graph: &mut Graph,
+    no_non_loop_parallel: bool,
+    has_self_loop: bool,
+) -> SpqrResult {
+    let mut self_loops = Vec::new();
+    let mut flags = Vec::new();
+    if has_self_loop {
+        flags.resize(graph.num_edges(), false);
+        for (index, flag) in flags.iter_mut().enumerate() {
+            let edge = graph.edge(EdgeId(index as u64));
+            if edge.src == edge.dst {
+                *flag = true;
+                self_loops.push(EdgeId(index as u64));
+            }
+        }
+    }
+    let loop_flags = if has_self_loop {
+        SelfLoopFlags::from_slice(&flags)
+    } else { SelfLoopFlags::none() };
+    let tree = build_spqr_tree_filtered_releasing_impl(
+        graph, loop_flags, None,
+        if no_non_loop_parallel { MultiEdgeMode::KnownSimple }
+        else { MultiEdgeMode::General },
+        true,
+    );
+    SpqrResult { tree, self_loops }
+}
+
 pub(crate) fn build_spqr_raw_no_self_loops(graph: &Graph) -> SpqrResult {
     debug_assert!((0..graph.num_edges()).all(|i| {
         let e = graph.edge(EdgeId(i as u64));
@@ -8146,6 +8176,58 @@ impl fmt::Display for SpqrTree {
 #[cfg(test)]
 mod stack_tests {
     use super::*;
+
+    #[test]
+    fn sp_compress_owned_wide_raw_core_preserves_complete_tree_and_mapping() {
+        fn graph(n: usize, edges: &[(u64,u64)]) -> Graph {
+            let mut g = Graph::with_capacity(n, edges.len());
+            g.add_nodes_fast(n);
+            for &(u,v) in edges { g.add_edge(NodeId(u), NodeId(v)); }
+            g
+        }
+        for seed in 0..192usize {
+            let n = 3 + seed % 16;
+            let mut edges: Vec<_> = (0..n).map(|i|
+                (i as u64, ((i + 1) % n) as u64)).collect();
+            for i in 0..n {
+                if (seed + i) % 3 == 0 {
+                    let v = (i + 2 + seed % (n - 2)) % n;
+                    if i != v { edges.push((i as u64, v as u64)); }
+                }
+            }
+            if seed % 2 == 0 { edges.push(edges[0]); }
+            if seed % 5 == 0 { edges.push((0,0)); edges.push((0,0)); }
+            let len = edges.len();
+            edges.rotate_left(seed % len);
+            if seed % 4 == 0 { edges.reverse(); }
+            for (i,edge) in edges.iter_mut().enumerate() {
+                if (seed + i) % 2 == 0 { std::mem::swap(&mut edge.0, &mut edge.1); }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let simple = edges.iter().filter(|(u,v)| u != v)
+                .all(|&(u,v)| seen.insert((u.min(v),u.max(v))));
+            let loops = edges.iter().any(|(u,v)| u == v);
+            let original = graph(n, &edges);
+            let expected = if simple { build_spqr_raw_no_multi_edges(&original) }
+                else if loops { build_spqr_raw(&original) }
+                else { build_spqr_raw_no_self_loops(&original) };
+            let mut owned = graph(n, &edges);
+            let result = build_spqr_raw_core_releasing(&mut owned, simple, loops);
+            assert!(expected.tree == result.tree, "raw tree differs at seed {}", seed);
+            assert_eq!(expected.self_loops, result.self_loops);
+            assert_eq!(result.tree.edge_to_tree_node.len(), edges.len());
+        }
+        for n in 0..3usize {
+            for edges in [vec![], if n > 0 { vec![(0,0)] } else { vec![] }] {
+                let original = graph(n,&edges);
+                let expected = build_spqr_raw_no_multi_edges(&original);
+                let mut owned = graph(n,&edges);
+                let result = build_spqr_raw_core_releasing(&mut owned,true,!edges.is_empty());
+                assert!(expected.tree == result.tree);
+                assert_eq!(expected.self_loops,result.self_loops);
+            }
+        }
+    }
 
     fn assert_split_work_graph_is_simple(
         graph: &Graph,

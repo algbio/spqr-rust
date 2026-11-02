@@ -80,7 +80,43 @@ pub fn reconstruct_timed(
     (tree, timings)
 }
 
+/// Same rebuild as the borrowing version for 64 bit edge ids,
+/// but frees the core copy and merged nodes early to lower peak memory.
+pub fn reconstruct_owned(
+    t_core: SpqrTree,
+    macro_tree: SpTree,
+    core_node_inv: Vec<NodeId>,
+) -> SpqrTree {
+    if macro_tree.stats.fully_sp_reducible != 0 || t_core.is_empty() {
+        drop(t_core);
+        drop(core_node_inv);
+        return reconstruct_fully_reducible_timed(&macro_tree).0;
+    }
+    let n_real_edges = macro_tree.stats.input_edges as usize;
+    let b = {
+        let inverse = if core_node_inv.is_empty() { &macro_tree.core_nodes } else { &core_node_inv };
+        reconstruct_copy_core(&t_core, &macro_tree, inverse)
+    };
+    drop(t_core);
+    drop(core_node_inv);
+    let mut b = reconstruct_expand_macros(b, &macro_tree);
+    drop(macro_tree);
+    b.normalize_in_place();
+    let mut tree = b.finalize(n_real_edges);
+    tree.normalize();
+    canonicalize_timed(&mut tree, &mut ReconstructTimings::default());
+    tree
+}
+
 fn reconstruct_build_builder(
+    t_core: &SpqrTree,
+    macro_tree: &SpTree,
+    core_node_inv: &[NodeId],
+) -> Builder {
+    reconstruct_expand_macros(reconstruct_copy_core(t_core, macro_tree, core_node_inv), macro_tree)
+}
+
+fn reconstruct_copy_core(
     t_core: &SpqrTree,
     macro_tree: &SpTree,
     core_node_inv: &[NodeId],
@@ -134,6 +170,10 @@ fn reconstruct_build_builder(
         }
     }
 
+    b
+}
+
+fn reconstruct_expand_macros(mut b: Builder, macro_tree: &SpTree) -> Builder {
     let original_recon_count = b.num_nodes();
 
     for recon_idx in 0..original_recon_count {

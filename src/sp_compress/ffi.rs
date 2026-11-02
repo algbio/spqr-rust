@@ -2,6 +2,7 @@
 
 use crate::sp_compress::direct::{
     try_compress_degree2_direct_graph, try_compress_degree2_direct_indexed,
+    try_compress_degree2_direct_input_edges,
 };
 use crate::sp_compress::direct_wide::{
     decode_u40_endpoint, edge_selection_u40, edge_selection_u64,
@@ -14,7 +15,7 @@ use crate::sp_compress::integration::{
     core_edges_have_no_non_loop_parallel, CompressAndSpqrResult, CoreNodeMapper,
 };
 use crate::sp_compress::logical_plan::{
-    LogicalPlan, LogicalSkeletonEdge,
+    LogicalPlan, LogicalSkeletonEdge, LogicalSkeletonScratch,
 };
 use crate::sp_compress::reduction::{
     compress_borrowed, compress_borrowed_timed, compress_borrowed_with_max_original_edge_id,
@@ -25,6 +26,98 @@ use crate::{EdgeId, Graph, NodeId, SkeletonEdge, SpqrNodeType, SpqrResult, SpqrT
 use std::ptr;
 use std::slice;
 use std::time::Instant;
+
+// optional timeline callback, not called per edge. Keep it alive until all workers join
+static REDUCTION_OBSERVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[no_mangle]
+pub extern "C" fn sp_compress_set_reduction_observer(observer: Option<extern "C" fn(u8)>) {
+    REDUCTION_OBSERVER.store(observer.map_or(0, |f| f as usize), std::sync::atomic::Ordering::Release);
+}
+struct ReductionObservation(Option<extern "C" fn(u8)>);
+impl ReductionObservation {
+    fn begin() -> Self {
+        let address = REDUCTION_OBSERVER.load(std::sync::atomic::Ordering::Acquire);
+        let callback = if address == 0 { None } else {
+            Some(unsafe { std::mem::transmute::<usize, extern "C" fn(u8)>(address) })
+        };
+        if let Some(f) = callback { f(1); }
+        Self(callback)
+    }
+}
+impl Drop for ReductionObservation {
+    fn drop(&mut self) { if let Some(f) = self.0 { f(0); } }
+}
+
+// Optional stats from each worker. The C++ side always reads them out, even on exceptions
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct SpCompressObservation {
+    pub compression_ns: u64,
+    pub spqr_ns: u64,
+    pub compression_calls: u64,
+    pub spqr_phases: u64,
+    pub spqr_kernel_calls: u64,
+}
+
+std::thread_local! {
+    static QUERY_OBSERVATION: std::cell::Cell<Option<SpCompressObservation>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[no_mangle]
+pub extern "C" fn sp_compress_observation_begin() -> u8 {
+    QUERY_OBSERVATION.with(|cell| {
+        if cell.get().is_some() { return 0; }
+        cell.set(Some(SpCompressObservation::default()));
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_observation_end(
+    out: *mut SpCompressObservation,
+) -> u8 {
+    QUERY_OBSERVATION.with(|cell| {
+        let Some(value) = cell.take() else { return 0; };
+        if !out.is_null() { *out = value; }
+        1
+    })
+}
+
+pub(crate) fn observation_start() -> Option<Instant> {
+    QUERY_OBSERVATION.with(|cell| cell.get().map(|_| Instant::now()))
+}
+
+fn observation_add(target: &mut u64, amount: u64) {
+    *target = target.checked_add(amount).expect("stats phase counter overflow");
+}
+
+pub(crate) fn observation_compression_end(start: Option<Instant>) {
+    let Some(start) = start else { return; };
+    let ns = u64::try_from(start.elapsed().as_nanos()).expect("stats phase duration overflow");
+    QUERY_OBSERVATION.with(|cell| {
+        if let Some(mut value) = cell.get() {
+            observation_add(&mut value.compression_ns, ns);
+            observation_add(&mut value.compression_calls, 1);
+            cell.set(Some(value));
+        }
+    });
+}
+
+pub(crate) fn observation_spqr_end(start: Option<Instant>, kernel_executed: bool) {
+    let Some(start) = start else { return; };
+    let ns = if kernel_executed {
+        u64::try_from(start.elapsed().as_nanos()).expect("stats phase duration overflow")
+    } else { 0 };
+    QUERY_OBSERVATION.with(|cell| {
+        if let Some(mut value) = cell.get() {
+            observation_add(&mut value.spqr_ns, ns);
+            observation_add(&mut value.spqr_phases, 1);
+            observation_add(&mut value.spqr_kernel_calls, u64::from(kernel_executed));
+            cell.set(Some(value));
+        }
+    });
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -460,6 +553,51 @@ pub struct MacroTreeFfi {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PackedSpNodeFfi {
+    pub kind: u8,
+    pub _pad: [u8; 3],
+    pub left: u32,
+    pub right: u32,
+    pub children_offset: u32,
+    pub children_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PackedSpNode16Ffi {
+    pub kind_left: u32,
+    pub right: u32,
+    pub children_offset: u32,
+    pub children_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PackedCoreEdgeFfi {
+    pub u: u32,
+    pub v: u32,
+    pub child: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PackedSkeletonEdgeFfi {
+    pub source: u32,
+    pub target: u32,
+    pub payload: u32,
+    pub virtual_id: u32,
+    pub aux: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PackedSkeletonEdge16Ffi {
+    pub low: u64,
+    pub high: u64,
+}
+
+#[repr(C)]
 pub struct CoreSpqrSnapshotFfi {
     pub root: u32,
     pub node_count: u32,
@@ -484,6 +622,11 @@ pub struct CoreSpqrSnapshotFfi {
 
     pub skeleton_num_nodes_ptr: *const u32,
     pub skeleton_num_nodes_len: u32,
+
+    pub packed_skeleton_edges_ptr: *const PackedSkeletonEdgeFfi,
+    pub packed_skeleton_edges_u31: u32,
+    pub packed_skeleton_edges16_ptr: *const PackedSkeletonEdge16Ffi,
+    pub packed_skeleton_edges_u22_26: u32,
 }
 
 #[repr(C)]
@@ -502,10 +645,156 @@ pub struct SpCompressSnapshotFfi {
     pub core_spqr: *const CoreSpqrSnapshotFfi,
     pub core_node_inv_ptr: *const u32,
     pub core_node_inv_len: u32,
+
+    pub packed_macros_ptr: *const PackedSpNodeFfi,
+    pub packed_macros16_ptr: *const PackedSpNode16Ffi,
+    pub packed_children_ptr: *const u32,
+    pub packed_core_edges_ptr: *const PackedCoreEdgeFfi,
+    pub packed_sp_reduction_u31: u32,
+    pub packed_sp_reduction_node_kind_bit: u32,
 }
 
 pub struct SpCompressLogicalPlan {
     plan: LogicalPlan,
+}
+
+pub struct SpCompressNativeRigidReader {
+    plan: *const SpCompressLogicalPlan,
+    reader: super::logical_plan::native_rigid_reader::NativeRigidReader,
+}
+
+#[repr(C)]
+pub struct SpCompressNativeRigidView {
+    node_count: u32,
+    mapping_ptr: *const u32,
+    edge_count: u32,
+}
+
+/// Creates a read only reader for one R node.
+/// # Safety
+/// `plan` must stay alive and unchanged until the reader and all its users are gone.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_native_rigid_reader_create_ffi(
+    plan: *const SpCompressLogicalPlan, node: u32,
+) -> *mut SpCompressNativeRigidReader {
+    if plan.is_null() { return ptr::null_mut(); }
+    let Some(reader)=super::logical_plan::native_rigid_reader::NativeRigidReader::new(
+        &(*plan).plan,node) else { return ptr::null_mut(); };
+    Box::into_raw(Box::new(SpCompressNativeRigidReader { plan,reader }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_native_rigid_reader_view_ffi(
+    reader: *const SpCompressNativeRigidReader,
+) -> SpCompressNativeRigidView {
+    if reader.is_null() {
+        return SpCompressNativeRigidView { node_count:0,mapping_ptr:ptr::null(),edge_count:0 };
+    }
+    let reader=&(*reader).reader;
+    SpCompressNativeRigidView { node_count:reader.mapping.len() as u32,
+        mapping_ptr:reader.mapping.as_ptr(),edge_count:reader.edge_count }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_native_rigid_reader_edge_ffi(
+    reader: *const SpCompressNativeRigidReader, index: u32,
+    output: *mut super::logical_plan::native_rigid_reader::NativeRigidEdge,
+) -> bool {
+    if reader.is_null() || output.is_null() { return false; }
+    let r=&*reader;
+    let Some(edge)=r.reader.edge(&(*r.plan).plan,index) else { return false; };
+    *output=edge;true
+}
+
+/// No accessor call may still be running when the view is freed.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_native_rigid_reader_free_ffi(
+    reader: *mut SpCompressNativeRigidReader,
+) {
+    if !reader.is_null() { drop(Box::from_raw(reader)); }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_macro_p_owners_ffi(
+    handle: *const SpCompressLogicalPlan, out: *mut u32, len: u32,
+) -> bool {
+    if handle.is_null() || (out.is_null() && len != 0) { return false; }
+    let owners = if len == 0 { &mut [] } else { slice::from_raw_parts_mut(out, len as usize) };
+    (*handle).plan.native_macro_p_owners(owners).is_some()
+}
+
+#[repr(C)]
+pub struct SpCompressNativeMacroView {
+    pub tree: MacroTreeFfi,
+    pub packed_macros: *const PackedSpNodeFfi,
+    pub packed_children: *const u32,
+    pub packed_core_edges: *const PackedCoreEdgeFfi,
+    pub core_spqr: *const crate::SpqrTree,
+    pub packed: u32,
+}
+
+/// Gives the collapsed S/P pieces as stored, with no copy, valid until the compressed tree is freed.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_native_macro_view_ffi(
+    handle: *const SpCompressLogicalPlan,
+    out: *mut SpCompressNativeMacroView,
+) -> bool {
+    if handle.is_null() || out.is_null() { return false; }
+    let plan = &(*handle).plan;
+    let view = if let Some(r) = plan.native_wide_backing() {
+        let t = &r.macro_tree;
+        let nodes = if r.core_node_inv.is_empty() { &t.core_nodes } else { &r.core_node_inv };
+        SpCompressNativeMacroView {
+            tree: MacroTreeFfi {
+                macros_ptr: t.macros.as_ptr(), macros_len: t.macros.len() as u64,
+                children_ptr: t.children.as_ptr(), children_len: t.children.len() as u64,
+                core_edges_ptr: t.core_edges.as_ptr(), core_edges_len: t.core_edges.len() as u64,
+                core_nodes_ptr: nodes.as_ptr() as *const u32, core_nodes_len: nodes.len() as u64,
+                input_endpoints_ptr: t.input_endpoints.as_ptr() as *const u32,
+                input_endpoints_len: (2 * t.input_endpoints.len()) as u64, stats: t.stats,
+            },
+            packed_macros: ptr::null(), packed_children: ptr::null(), packed_core_edges: ptr::null(),
+            core_spqr: r.core_spqr.as_ref().map_or(ptr::null(), |c| &c.tree), packed: 0,
+        }
+    } else if let Some(t) = plan.native_packed_wide_backing() {
+        SpCompressNativeMacroView {
+            tree: MacroTreeFfi {
+                macros_ptr: ptr::null(), macros_len: t.macros.len() as u64,
+                children_ptr: ptr::null(), children_len: t.children_len as u64,
+                core_edges_ptr: ptr::null(), core_edges_len: t.core_edges_len as u64,
+                core_nodes_ptr: t.core_nodes.as_ptr() as *const u32, core_nodes_len: t.core_nodes.len() as u64,
+                input_endpoints_ptr: t.input_endpoints.as_ptr() as *const u32,
+                input_endpoints_len: (2 * t.input_endpoints.len()) as u64, stats: t.stats,
+            },
+            packed_macros: t.macros.as_ptr() as *const PackedSpNodeFfi,
+            packed_children: t.children.as_ptr(),
+            packed_core_edges: t.core_edges.as_ptr() as *const PackedCoreEdgeFfi,
+            core_spqr: t.core_spqr.as_ref().map_or(ptr::null(), |c| &c.tree), packed: 2,
+        }
+    } else if let Some((t, core)) = plan.native_compact_backing() {
+        assert_eq!(std::mem::size_of::<crate::sp_compress::types32::SpNode>(), std::mem::size_of::<PackedSpNodeFfi>());
+        assert_eq!(std::mem::size_of::<crate::sp_compress::types32::CoreEdge>(), std::mem::size_of::<PackedCoreEdgeFfi>());
+        SpCompressNativeMacroView {
+            tree: MacroTreeFfi {
+                macros_ptr: ptr::null(), macros_len: t.macros.len() as u64,
+                children_ptr: ptr::null(), children_len: t.children.len() as u64,
+                core_edges_ptr: ptr::null(), core_edges_len: t.core_edges.len() as u64,
+                core_nodes_ptr: t.core_nodes.as_ptr() as *const u32, core_nodes_len: t.core_nodes.len() as u64,
+                input_endpoints_ptr: t.input_endpoints.as_ptr() as *const u32,
+                input_endpoints_len: (2 * t.input_endpoints.len()) as u64, stats: t.stats,
+            },
+            packed_macros: t.macros.as_ptr() as *const PackedSpNodeFfi,
+            packed_children: t.children.as_ptr(),
+            packed_core_edges: t.core_edges.as_ptr() as *const PackedCoreEdgeFfi,
+            core_spqr: core.map_or(ptr::null(), |c| &c.tree), packed: 1,
+        }
+    } else { return false; };
+    out.write(view);
+    true
+}
+
+pub struct SpCompressLogicalReader {
+    scratch: LogicalSkeletonScratch,
 }
 
 #[repr(C)]
@@ -896,6 +1185,25 @@ fn copy_slice<T: Copy>(ptr: *const T, len: usize) -> Option<Vec<T>> {
     Some(unsafe { slice::from_raw_parts(ptr, len) }.to_vec())
 }
 
+unsafe fn borrow_slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+#[inline]
+fn unpack_child_u31(child: u32) -> ChildRef {
+    if child & 0x8000_0000 != 0 {
+        crate::sp_compress::types::TAG_BIT | u64::from(child & 0x7fff_ffff)
+    } else {
+        u64::from(child)
+    }
+}
+
 fn spqr_tree_from_snapshot(core: &CoreSpqrSnapshotFfi, num_core_edges: usize) -> Option<SpqrTree> {
     let n = core.node_count as usize;
     if n == 0 {
@@ -929,7 +1237,111 @@ fn spqr_tree_from_snapshot(core: &CoreSpqrSnapshotFfi, num_core_edges: usize) ->
     let children_raw = copy_slice(core.children_ptr, core.children_len as usize)?;
     let children: Vec<TreeNodeId> = children_raw.into_iter().map(TreeNodeId).collect();
     let skeleton_offsets = copy_slice(core.skeleton_offsets_ptr, n + 1)?;
-    let skeleton_edges = copy_slice(core.skeleton_edges_ptr, core.skeleton_edges_len as usize)?;
+    if core.packed_skeleton_edges_u22_26 > 1
+        || (core.packed_skeleton_edges_u22_26 == 1
+            && core.packed_skeleton_edges_u31 != 1)
+    {
+        return None;
+    }
+    let skeleton_edges = if core.packed_skeleton_edges_u31 == 0 {
+        copy_slice(core.skeleton_edges_ptr, core.skeleton_edges_len as usize)?
+    } else if core.packed_skeleton_edges_u22_26 == 1 {
+        let packed = unsafe {
+            borrow_slice(
+                core.packed_skeleton_edges16_ptr,
+                core.skeleton_edges_len as usize,
+            )?
+        };
+        let mut decoded = Vec::with_capacity(packed.len());
+        for &edge in packed {
+            if edge.high >> 60 != 0 {
+                return None;
+            }
+            let source = (edge.low & 0x003f_ffff) as u32;
+            let target = ((edge.low >> 22) & 0x003f_ffff) as u32;
+            let aux_raw = (((edge.low >> 44) & 0x000f_ffff)
+                | ((edge.high & 0x3) << 20)) as u32;
+            let virtual_raw = ((edge.high >> 2) & 0x03ff_ffff) as u32;
+            let payload = (edge.high >> 28) as u32;
+            let aux = if aux_raw == 0x003f_ffff {
+                crate::INVALID
+            } else {
+                aux_raw
+            };
+            let virtual_id = if virtual_raw == 0x03ff_ffff {
+                crate::INVALID
+            } else {
+                virtual_raw
+            };
+            if payload & 0x8000_0000 == 0 {
+                if virtual_id != crate::INVALID || aux != crate::INVALID {
+                    return None;
+                }
+                decoded.push(SkeletonEdge {
+                    src: NodeId(source), dst: NodeId(target),
+                    real_edge: EdgeId(payload), virtual_id: crate::INVALID,
+                    twin_tree_node: TreeNodeId::INVALID,
+                    twin_edge_idx: crate::INVALID,
+                });
+            } else {
+                let twin = payload & 0x7fff_ffff;
+                if virtual_id == crate::INVALID || aux == crate::INVALID
+                    || twin as usize >= n
+                {
+                    return None;
+                }
+                decoded.push(SkeletonEdge {
+                    src: NodeId(source), dst: NodeId(target),
+                    real_edge: EdgeId::INVALID, virtual_id,
+                    twin_tree_node: TreeNodeId(twin), twin_edge_idx: aux,
+                });
+            }
+        }
+        decoded
+    } else {
+        if core.packed_skeleton_edges_u31 != 1 {
+            return None;
+        }
+        let packed = unsafe {
+            borrow_slice(
+                core.packed_skeleton_edges_ptr,
+                core.skeleton_edges_len as usize,
+            )?
+        };
+        let mut decoded = Vec::with_capacity(packed.len());
+        for &edge in packed {
+            if edge.payload & 0x8000_0000 == 0 {
+                if edge.virtual_id != crate::INVALID || edge.aux != crate::INVALID {
+                    return None;
+                }
+                decoded.push(SkeletonEdge {
+                    src: NodeId(edge.source),
+                    dst: NodeId(edge.target),
+                    real_edge: EdgeId(edge.payload),
+                    virtual_id: crate::INVALID,
+                    twin_tree_node: TreeNodeId::INVALID,
+                    twin_edge_idx: crate::INVALID,
+                });
+            } else {
+                let twin = edge.payload & 0x7fff_ffff;
+                if edge.virtual_id == crate::INVALID
+                    || edge.aux == crate::INVALID
+                    || twin as usize >= n
+                {
+                    return None;
+                }
+                decoded.push(SkeletonEdge {
+                    src: NodeId(edge.source),
+                    dst: NodeId(edge.target),
+                    real_edge: EdgeId::INVALID,
+                    virtual_id: edge.virtual_id,
+                    twin_tree_node: TreeNodeId(twin),
+                    twin_edge_idx: edge.aux,
+                });
+            }
+        }
+        decoded
+    };
     let node_mapping_offsets = copy_slice(core.node_mapping_offsets_ptr, n + 1)?;
     let node_mapping_raw = copy_slice(core.node_mapping_ptr, core.node_mapping_len as usize)?;
     let node_mapping: Vec<NodeId> = node_mapping_raw.into_iter().map(NodeId).collect();
@@ -988,17 +1400,85 @@ pub unsafe extern "C" fn sp_compress_from_snapshot_ffi(
     }
     let snap = unsafe { &*snapshot };
 
-    let macros = match copy_slice(snap.macros_ptr, snap.macros_len as usize) {
-        Some(v) => v,
-        None => return ptr::null_mut(),
-    };
-    let children = match copy_slice(snap.children_ptr, snap.children_len as usize) {
-        Some(v) => v,
-        None => return ptr::null_mut(),
-    };
-    let core_edges = match copy_slice(snap.core_edges_ptr, snap.core_edges_len as usize) {
-        Some(v) => v,
-        None => return ptr::null_mut(),
+    if snap.packed_sp_reduction_u31 > 1
+        || snap.packed_sp_reduction_node_kind_bit > 1
+        || (snap.packed_sp_reduction_node_kind_bit == 1
+            && snap.packed_sp_reduction_u31 == 0)
+    {
+        return ptr::null_mut();
+    }
+    let (macros, children, core_edges) = if snap.packed_sp_reduction_u31 == 0 {
+        let macros = match copy_slice(snap.macros_ptr, snap.macros_len as usize) {
+            Some(v) => v,
+            None => return ptr::null_mut(),
+        };
+        let children = match copy_slice(snap.children_ptr, snap.children_len as usize) {
+            Some(v) => v,
+            None => return ptr::null_mut(),
+        };
+        let core_edges = match copy_slice(snap.core_edges_ptr, snap.core_edges_len as usize) {
+            Some(v) => v,
+            None => return ptr::null_mut(),
+        };
+        (macros, children, core_edges)
+    } else {
+        let macros: Vec<SpNode> = if snap.packed_sp_reduction_node_kind_bit == 1 {
+            let packed = match unsafe {
+                borrow_slice(snap.packed_macros16_ptr, snap.macros_len as usize)
+            } {
+                Some(v) => v,
+                None => return ptr::null_mut(),
+            };
+            packed.iter().map(|node| SpNode {
+                kind: if node.kind_left & 0x8000_0000 != 0 { 2 } else { 1 },
+                _pad: [0; 3],
+                left: node.kind_left & 0x7fff_ffff,
+                right: node.right,
+                children_offset: u64::from(node.children_offset),
+                children_count: u64::from(node.children_count),
+            }).collect()
+        } else {
+            let packed = match unsafe {
+                borrow_slice(snap.packed_macros_ptr, snap.macros_len as usize)
+            } {
+                Some(v) => v,
+                None => return ptr::null_mut(),
+            };
+            packed.iter().map(|node| SpNode {
+                kind: node.kind,
+                _pad: node._pad,
+                left: node.left,
+                right: node.right,
+                children_offset: u64::from(node.children_offset),
+                children_count: u64::from(node.children_count),
+            }).collect()
+        };
+        let packed_children = match unsafe {
+            borrow_slice(snap.packed_children_ptr, snap.children_len as usize)
+        } {
+            Some(v) => v,
+            None => return ptr::null_mut(),
+        };
+        let packed_core_edges = match unsafe {
+            borrow_slice(snap.packed_core_edges_ptr, snap.core_edges_len as usize)
+        } {
+            Some(v) => v,
+            None => return ptr::null_mut(),
+        };
+        let children = packed_children
+            .iter()
+            .copied()
+            .map(unpack_child_u31)
+            .collect();
+        let core_edges = packed_core_edges
+            .iter()
+            .map(|edge| CoreEdge {
+                u: edge.u,
+                v: edge.v,
+                child: unpack_child_u31(edge.child),
+            })
+            .collect();
+        (macros, children, core_edges)
     };
     let core_nodes_raw = match copy_slice(snap.core_nodes_ptr, snap.core_nodes_len as usize) {
         Some(v) => v,
@@ -1084,6 +1564,20 @@ fn empty_logical_skeleton_view() -> SpCompressLogicalSkeletonView {
 pub unsafe extern "C" fn sp_compress_handle_into_logical_plan_ffi(
     handle: *mut SpCompressHandle,
 ) -> *mut SpCompressLogicalPlan {
+    logical_plan_from_handle(handle, false)
+}
+
+/// Optional version that stores columns as full 32 bit values.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_handle_into_packed_wide_logical_plan_ffi(
+    handle: *mut SpCompressHandle,
+) -> *mut SpCompressLogicalPlan {
+    logical_plan_from_handle(handle, true)
+}
+
+unsafe fn logical_plan_from_handle(
+    handle: *mut SpCompressHandle, packed_wide: bool,
+) -> *mut SpCompressLogicalPlan {
     if handle.is_null() {
         return ptr::null_mut();
     }
@@ -1092,10 +1586,86 @@ pub unsafe extern "C" fn sp_compress_handle_into_logical_plan_ffi(
         SpCompressHandle::WithSpqr(result) => result,
         _ => return ptr::null_mut(),
     };
-    let Some(plan) = LogicalPlan::from_result(result) else {
+    let plan = if packed_wide { LogicalPlan::from_packed_wide_result(result) }
+        else { LogicalPlan::from_result(result) };
+    let Some(plan) = plan else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(SpCompressLogicalPlan { plan }))
+}
+
+fn narrow_direct_child(
+    child: crate::sp_compress::types::ChildRef,
+) -> Option<crate::sp_compress::types32::ChildRef> {
+    if crate::sp_compress::types::child_is_macro(child) {
+        let macro_id = crate::sp_compress::types::child_as_macro(child);
+        let compact = u32::try_from(macro_id).ok()?;
+        if compact > crate::sp_compress::types32::PAYLOAD_MASK {
+            return None;
+        }
+        Some(crate::sp_compress::types32::make_child_macro(compact))
+    } else {
+        let edge = crate::sp_compress::types::child_as_edge(child);
+        if edge.0 > crate::sp_compress::types32::PAYLOAD_MASK {
+            return None;
+        }
+        Some(crate::sp_compress::types32::make_child_edge(edge))
+    }
+}
+
+/// Turns the 64 bit tree from the direct reduction into the 32 bit tree used for queries.
+/// Endpoints and core nodes move without a copy, and each id is checked before it is cut to 32 bits.
+fn narrow_direct_tree(
+    tree: crate::sp_compress::types::SpTree,
+) -> Option<crate::sp_compress::types32::SpTree> {
+    let crate::sp_compress::types::SpTree {
+        macros,
+        children,
+        core_edges,
+        core_nodes,
+        input_endpoints,
+        stats,
+    } = tree;
+    if macros.len()
+        > crate::sp_compress::types32::PAYLOAD_MASK as usize + 1usize
+    {
+        return None;
+    }
+    let macros = macros
+        .into_iter()
+        .map(|node| {
+            Some(crate::sp_compress::types32::SpNode {
+                kind: node.kind,
+                _pad: node._pad,
+                left: node.left,
+                right: node.right,
+                children_offset: u32::try_from(node.children_offset).ok()?,
+                children_count: u32::try_from(node.children_count).ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let children = children
+        .into_iter()
+        .map(narrow_direct_child)
+        .collect::<Option<Vec<_>>>()?;
+    let core_edges = core_edges
+        .into_iter()
+        .map(|edge| {
+            Some(crate::sp_compress::types32::CoreEdge {
+                u: edge.u,
+                v: edge.v,
+                child: narrow_direct_child(edge.child)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(crate::sp_compress::types32::SpTree {
+        macros,
+        children,
+        core_edges,
+        core_nodes,
+        input_endpoints,
+        stats,
+    })
 }
 
 /// Builds an SpCompressLogicalPlan directly from the 32 bit reduction, without converting to 64 bit.
@@ -1126,16 +1696,23 @@ pub unsafe extern "C" fn sp_compress_compact_logical_plan_ffi(
     } else {
         slice::from_raw_parts(contractible_ptr, contractible_len as usize)
     };
-    let compressed = crate::sp_compress::reduction32::compress_borrowed(
-        n_nodes,
-        edges,
-        contractible,
-    );
-    if !compressed.success || compressed.tree.macros.is_empty() {
+    let compact_tree = {
+        let _timeline = ReductionObservation::begin();
+        if let Some(tree) = super::direct_compact_query::try_input(n_nodes, edges, contractible) {
+            tree
+        } else {
+            // Inputs this fast path does not support go to the general path before any query work starts
+            let Some(compressed) = try_compress_degree2_direct_input_edges(
+                n_nodes, edges, contractible) else { return ptr::null_mut(); };
+            if !compressed.success { return ptr::null_mut(); }
+            let Some(tree) = narrow_direct_tree(compressed.tree) else { return ptr::null_mut(); };
+            tree
+        }
+    };
+    let Some(core_spqr) = build_core_spqr_parts_fast32(n_nodes, &compact_tree) else {
         return ptr::null_mut();
-    }
-    let core_spqr = build_core_spqr_parts_fast32(n_nodes, &compressed.tree);
-    let Some(plan) = LogicalPlan::from_compact_result(compressed.tree, core_spqr) else {
+    };
+    let Some(plan) = LogicalPlan::from_compact_result(compact_tree, core_spqr) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(SpCompressLogicalPlan { plan }))
@@ -1146,6 +1723,171 @@ pub unsafe extern "C" fn sp_compress_compact_logical_plan_ffi(
 pub unsafe extern "C" fn sp_compress_logical_plan_from_snapshot_ffi(
     snapshot: *const SpCompressSnapshotFfi,
 ) -> *mut SpCompressLogicalPlan {
+    if !snapshot.is_null() {
+        let snap = unsafe { &*snapshot };
+        // snapshots with packed 31 bit SP reduction data keep that layout, and others take the 64 bit path below
+        if snap.packed_sp_reduction_u31 == 1 && snap.core_node_inv_len == 0 {
+            if snap.packed_sp_reduction_node_kind_bit > 1 {
+                return ptr::null_mut();
+            }
+            let packed_macros = if snap.packed_sp_reduction_node_kind_bit == 0 {
+                let Some(value) = (unsafe {
+                    borrow_slice(snap.packed_macros_ptr, snap.macros_len as usize)
+                }) else {
+                    return ptr::null_mut();
+                };
+                Some(value)
+            } else {
+                None
+            };
+            let packed_macros16 = if snap.packed_sp_reduction_node_kind_bit == 1 {
+                let Some(value) = (unsafe {
+                    borrow_slice(snap.packed_macros16_ptr, snap.macros_len as usize)
+                }) else {
+                    return ptr::null_mut();
+                };
+                Some(value)
+            } else {
+                None
+            };
+            let Some(packed_children) = (unsafe {
+                borrow_slice(snap.packed_children_ptr, snap.children_len as usize)
+            }) else {
+                return ptr::null_mut();
+            };
+            let Some(packed_core_edges) = (unsafe {
+                borrow_slice(snap.packed_core_edges_ptr, snap.core_edges_len as usize)
+            }) else {
+                return ptr::null_mut();
+            };
+            let Some(core_nodes_raw) = copy_slice(
+                snap.core_nodes_ptr,
+                snap.core_nodes_len as usize,
+            ) else {
+                return ptr::null_mut();
+            };
+            let Some(input_endpoint_raw) = copy_slice(
+                snap.input_endpoints_ptr,
+                snap.input_endpoints_len as usize,
+            ) else {
+                return ptr::null_mut();
+            };
+            if input_endpoint_raw.len() % 2 != 0
+                || input_endpoint_raw.len() / 2 > u32::MAX as usize
+            {
+                return ptr::null_mut();
+            }
+            let input_edge_count = input_endpoint_raw.len() / 2;
+            let macro_count = snap.macros_len as usize;
+            let child_ok = |child: u32| {
+                let payload = (child & 0x7fff_ffff) as usize;
+                if child & 0x8000_0000 != 0 {
+                    payload < macro_count
+                } else {
+                    payload < input_edge_count
+                }
+            };
+            if let Some(nodes) = packed_macros {
+                for node in nodes {
+                    let begin = node.children_offset as usize;
+                    let count = node.children_count as usize;
+                    if (node.kind != crate::sp_compress::types32::SP_KIND_SERIES
+                        && node.kind != crate::sp_compress::types32::SP_KIND_PARALLEL)
+                        || begin > packed_children.len()
+                        || count > packed_children.len() - begin
+                    {
+                        return ptr::null_mut();
+                    }
+                }
+            }
+            if let Some(nodes) = packed_macros16 {
+                for node in nodes {
+                    let begin = node.children_offset as usize;
+                    let count = node.children_count as usize;
+                    if begin > packed_children.len()
+                        || count > packed_children.len() - begin
+                    {
+                        return ptr::null_mut();
+                    }
+                }
+            }
+            if packed_children.iter().copied().any(|child| !child_ok(child))
+                || packed_core_edges.iter().any(|edge| !child_ok(edge.child))
+            {
+                return ptr::null_mut();
+            }
+            let macros = if let Some(nodes) = packed_macros16 {
+                nodes.iter().map(|node| crate::sp_compress::types32::SpNode {
+                    kind: if node.kind_left & 0x8000_0000 != 0 {
+                        crate::sp_compress::types32::SP_KIND_PARALLEL
+                    } else {
+                        crate::sp_compress::types32::SP_KIND_SERIES
+                    },
+                    _pad: [0; 3],
+                    left: node.kind_left & 0x7fff_ffff,
+                    right: node.right,
+                    children_offset: node.children_offset,
+                    children_count: node.children_count,
+                }).collect()
+            } else {
+                packed_macros.unwrap().iter().map(|node| {
+                    crate::sp_compress::types32::SpNode {
+                        kind: node.kind,
+                        _pad: node._pad,
+                        left: node.left,
+                        right: node.right,
+                        children_offset: node.children_offset,
+                        children_count: node.children_count,
+                    }
+                }).collect()
+            };
+            let children = packed_children.to_vec();
+            let core_edges = packed_core_edges
+                .iter()
+                .map(|edge| crate::sp_compress::types32::CoreEdge {
+                    u: edge.u,
+                    v: edge.v,
+                    child: edge.child,
+                })
+                .collect();
+            let input_endpoints = input_endpoint_raw
+                .chunks_exact(2)
+                .map(|pair| [pair[0], pair[1]])
+                .collect();
+            let mut compact_tree = crate::sp_compress::types32::SpTree {
+                macros,
+                children,
+                core_edges,
+                core_nodes: core_nodes_raw.into_iter().map(NodeId).collect(),
+                input_endpoints,
+                stats: snap.stats,
+            };
+            compact_tree.update_stats();
+            compact_tree.stats.input_edges = input_edge_count as u32;
+            compact_tree.stats.input_nodes = snap.stats.input_nodes;
+            compact_tree.stats.series_reductions = snap.stats.series_reductions;
+            compact_tree.stats.parallel_reductions = snap.stats.parallel_reductions;
+            compact_tree.stats.iterations = snap.stats.iterations;
+            compact_tree.stats.fully_sp_reducible = snap.stats.fully_sp_reducible;
+
+            let core_spqr = if snap.core_spqr.is_null() {
+                None
+            } else {
+                let Some(tree) = spqr_tree_from_snapshot(
+                    unsafe { &*snap.core_spqr },
+                    compact_tree.core_edges.len(),
+                ) else {
+                    return ptr::null_mut();
+                };
+                Some(SpqrResult { tree, self_loops: Vec::new() })
+            };
+            let Some(plan) = LogicalPlan::from_compact_result(compact_tree, core_spqr)
+            else {
+                return ptr::null_mut();
+            };
+            return Box::into_raw(Box::new(SpCompressLogicalPlan { plan }));
+        }
+    }
     let handle = sp_compress_from_snapshot_ffi(snapshot);
     sp_compress_handle_into_logical_plan_ffi(handle)
 }
@@ -1198,7 +1940,154 @@ pub unsafe extern "C" fn sp_compress_logical_plan_get_view(
     }
 }
 
-/// The pointers stay valid only until the next call on the same compressed tree.
+/// Frees the plan's core edge lookup. Call it before prepare_readers, and only
+/// when you are its only user and won't export the full tree.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_release_core_owner_index_ffi(
+    handle: *mut SpCompressLogicalPlan,
+) -> u64 {
+    if handle.is_null() { return 0; }
+    (*handle).plan.release_core_owner_index_for_consuming_query()
+}
+
+/// Sets up the twin columns, so call before starting reader threads.
+/// # Safety
+/// The plan must stay alive and unchanged until every reader call is done.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_prepare_readers_ffi(
+    handle: *mut SpCompressLogicalPlan,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    (*handle).plan.prepare_readers()
+}
+
+#[no_mangle]
+pub extern "C" fn sp_compress_logical_reader_create_ffi()
+    -> *mut SpCompressLogicalReader
+{
+    Box::into_raw(Box::new(SpCompressLogicalReader {
+        scratch: LogicalSkeletonScratch::default(),
+    }))
+}
+
+/// Returns pointers to columns already prepared, with no allocation.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_parent_edges_ffi(
+    handle: *const SpCompressLogicalPlan,
+    reciprocal: bool,
+    length: *mut u32,
+) -> *const u32 {
+    if length.is_null() { return ptr::null(); }
+    *length = 0;
+    if handle.is_null() { return ptr::null(); }
+    let plan = &(*handle).plan;
+    let values = if reciprocal { plan.parent_twin_edges() } else { plan.parent_edges() };
+    if values.len() != plan.node_types().len() { return ptr::null(); }
+    let Ok(count) = u32::try_from(values.len()) else { return ptr::null(); };
+    *length = count;
+    values.as_ptr()
+}
+
+/// Returns one stored byte per real edge that says how the edge belongs to S nodes, without allocating.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_real_edge_s_memberships_ffi(
+    handle: *const SpCompressLogicalPlan, length: *mut u32,
+) -> *const u8 {
+    if length.is_null() { return ptr::null(); }
+    *length = 0;
+    if handle.is_null() { return ptr::null(); }
+    let values = (*handle).plan.real_edge_s_memberships();
+    if values.is_empty() { return ptr::null(); }
+    let Ok(count) = u32::try_from(values.len()) else { return ptr::null(); };
+    *length = count;
+    values.as_ptr()
+}
+
+/// Reads the three edges of a small leaf S node without allocating, and leaves output unchanged on false.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_leaf_triangle_ffi(
+    handle: *const SpCompressLogicalPlan, tree_node: u32, output: *mut u32,
+) -> bool {
+    if handle.is_null() || output.is_null() { return false; }
+    let Some(recipe) = (*handle).plan.leaf_triangle(tree_node) else { return false; };
+    ptr::copy_nonoverlapping(recipe.as_ptr(), output, recipe.len());
+    true
+}
+
+/// Writes the fixed 8 word description of a P node with three edges.
+/// Returns 0 if not supported (output unchanged), else 1 plus its parent edge (4 means root).
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_parallel_three_ffi(
+    handle: *const SpCompressLogicalPlan, tree_node: u32, output: *mut u32,
+) -> u8 {
+    if handle.is_null() || output.is_null() { return 0; }
+    let Some((recipe,parent)) = (*handle).plan.parallel_three(tree_node) else { return 0; };
+    ptr::copy_nonoverlapping(recipe.as_ptr(), output, recipe.len());
+    parent
+}
+
+/// Writes the two poles of a P node, sorted, as block ids. Output is unchanged on false.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_parallel_poles_ffi(
+    handle: *const SpCompressLogicalPlan, tree_node: u32, output: *mut u32,
+) -> bool {
+    if handle.is_null() || output.is_null() { return false; }
+    let Some(poles) = (*handle).plan.parallel_poles(tree_node) else { return false; };
+    ptr::copy_nonoverlapping(poles.as_ptr(), output, 2);
+    true
+}
+
+/// Builds one skeleton from a prepared plan into a reader.
+/// # Safety
+/// One caller per reader at a time. The result stays valid until the next build on that reader or its free.
+/// The plan must stay alive and unchanged until all reader threads have joined.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_reader_materialize_skeleton_ffi(
+    handle: *const SpCompressLogicalPlan,
+    reader: *mut SpCompressLogicalReader,
+    tree_node: u32,
+) -> SpCompressLogicalSkeletonView {
+    if handle.is_null() || reader.is_null() {
+        return empty_logical_skeleton_view();
+    }
+    let plan = &(*handle).plan;
+    let scratch = &mut (*reader).scratch;
+    if !plan.materialize_skeleton_into(tree_node, scratch) {
+        return empty_logical_skeleton_view();
+    }
+    logical_skeleton_view(scratch.mapping(), scratch.edges())
+}
+
+/// Returns the ordered cycle of an S node, or empty to mean use the general reader.
+/// Any call ends the earlier results of this reader.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_reader_series_cycle_ffi(
+    handle: *const SpCompressLogicalPlan,
+    reader: *mut SpCompressLogicalReader,
+    tree_node: u32,
+) -> SpCompressLogicalSkeletonView {
+    if handle.is_null() || reader.is_null() { return empty_logical_skeleton_view(); }
+    let plan=&(*handle).plan;
+    let scratch=&mut (*reader).scratch;
+    if !plan.materialize_series_cycle_into(tree_node,scratch) { return empty_logical_skeleton_view(); }
+    logical_skeleton_view(scratch.mapping(),scratch.edges())
+}
+
+/// Free only after all calls using this reader have finished.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_reader_free_ffi(
+    reader: *mut SpCompressLogicalReader,
+) {
+    if !reader.is_null() {
+        drop(Box::from_raw(reader));
+    }
+}
+
+/// Builds a skeleton into the one shared buffer of the compressed tree.
+/// # Safety
+/// Pointers last until the next call on the same tree. Do not call while reader calls run.
 #[no_mangle]
 pub unsafe extern "C" fn sp_compress_logical_plan_materialize_skeleton_ffi(
     handle: *mut SpCompressLogicalPlan,
@@ -1213,6 +2102,13 @@ pub unsafe extern "C" fn sp_compress_logical_plan_materialize_skeleton_ffi(
     }
     let mapping = plan.scratch_mapping();
     let edges = plan.scratch_edges();
+    logical_skeleton_view(mapping, edges)
+}
+
+fn logical_skeleton_view(
+    mapping: &[u32],
+    edges: &[LogicalSkeletonEdge],
+) -> SpCompressLogicalSkeletonView {
     let (Ok(node_count), Ok(mapping_len), Ok(edges_len)) = (
         u32::try_from(mapping.len()),
         u32::try_from(mapping.len()),
@@ -1230,6 +2126,18 @@ pub unsafe extern "C" fn sp_compress_logical_plan_materialize_skeleton_ffi(
         edges_ptr: edges.as_ptr(),
         edges_len,
     }
+}
+
+/// Heap bytes kept by the query structure, for diagnostics, or zero for a null handle.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_heap_bytes(
+    handle: *const SpCompressLogicalPlan,
+) -> u64 {
+    if handle.is_null() {
+        return 0;
+    }
+    std::mem::size_of::<SpCompressLogicalPlan>() as u64 - std::mem::size_of::<LogicalPlan>() as u64
+        + (*handle).plan.heap_bytes()
 }
 
 #[no_mangle]
@@ -1274,12 +2182,16 @@ pub unsafe extern "C" fn sp_compress_ffi(
 
     let debug_sp_compress_ffi = std::env::var_os("BF_DEBUG_SP_COMPRESS_FFI").is_some();
     let t_compress = Instant::now();
-    let cr = compress_borrowed_with_max_original_edge_id(
+    let cr = {
+        let _timeline = ReductionObservation::begin();
+        let cr = compress_borrowed_with_max_original_edge_id(
         n_nodes,
         edges_slice,
         contr_slice,
         max_original_edge_id,
     );
+        cr
+    };
     if debug_sp_compress_ffi {
         eprintln!(
             "[sp-compress-ffi] phase=compress ms={:.3} n_nodes={} edges={} success={} macros={} core_nodes={} core_edges={} series={} parallel={} fully_sp={}",
@@ -1301,8 +2213,8 @@ pub unsafe extern "C" fn sp_compress_ffi(
     let handle = if build_core_spqr != 0 {
         if success {
             let t_core_spqr = Instant::now();
-            let (core_spqr, core_node_remap, core_node_inv) =
-                build_core_spqr_parts_fast(n_nodes, &macro_tree);
+            let Some((core_spqr, core_node_remap, core_node_inv)) =
+                build_core_spqr_parts_fast(n_nodes, &macro_tree) else { return ptr::null_mut(); };
             if debug_sp_compress_ffi {
                 eprintln!(
                     "[sp-compress-ffi] phase=build_core_spqr ms={:.3} core_spqr={} core_node_inv={}",
@@ -1337,6 +2249,97 @@ pub unsafe extern "C" fn sp_compress_ffi(
 /// Compresses the series and parallel parts of the graph and keeps all memory in the returned handle.
 /// The common degree two case needs no C++ edges and no SPQR tree.
 #[no_mangle]
+pub unsafe extern "C" fn sp_compress_direct_input_edges_ffi(
+    n_nodes: u32,
+    edges_ptr: *const InputEdge,
+    edges_len: u32,
+    _max_original_edge_id: u32,
+    contractible_ptr: *const u8,
+    contractible_len: u32,
+    build_core_spqr: u8,
+) -> *mut SpCompressHandle {
+    if (edges_ptr.is_null() && edges_len != 0)
+        || (contractible_ptr.is_null() && contractible_len != 0)
+        || (contractible_len as u64) < (n_nodes as u64)
+    {
+        return ptr::null_mut();
+    }
+    let edges_slice: &[InputEdge] = if edges_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(edges_ptr, edges_len as usize)
+    };
+    let contr_slice: &[u8] = if contractible_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(contractible_ptr, contractible_len as usize)
+    };
+
+    let debug_sp_compress_ffi = std::env::var_os("BF_DEBUG_SP_COMPRESS_FFI").is_some();
+    let t_compress = Instant::now();
+    let cr = {
+        let _timeline = ReductionObservation::begin();
+        let Some(cr) = try_compress_degree2_direct_input_edges(
+        n_nodes,
+        edges_slice,
+        contr_slice,
+    ) else {
+        return ptr::null_mut();
+    };
+        cr
+    };
+    if debug_sp_compress_ffi {
+        eprintln!(
+            "[sp-compress-ffi] phase=direct_input_edges ms={:.3} n_nodes={} edges={} success={} macros={} core_nodes={} core_edges={} series={} parallel={} fully_sp={}",
+            t_compress.elapsed().as_secs_f64() * 1000.0,
+            n_nodes,
+            edges_len,
+            cr.success as u8,
+            cr.tree.stats.macro_count,
+            cr.tree.stats.core_nodes,
+            cr.tree.stats.core_edges_count,
+            cr.tree.stats.series_reductions,
+            cr.tree.stats.parallel_reductions,
+            cr.tree.stats.fully_sp_reducible,
+        );
+    }
+    let success = cr.success;
+    let macro_tree = cr.tree;
+    let handle = if build_core_spqr != 0 {
+        if success {
+            let t_core_spqr = Instant::now();
+            let Some((core_spqr, core_node_remap, core_node_inv)) =
+                build_core_spqr_parts_fast(n_nodes, &macro_tree) else { return ptr::null_mut(); };
+            if debug_sp_compress_ffi {
+                eprintln!(
+                    "[sp-compress-ffi] phase=direct_build_core_spqr ms={:.3} core_spqr={} core_node_inv={}",
+                    t_core_spqr.elapsed().as_secs_f64() * 1000.0,
+                    core_spqr.is_some() as u8,
+                    core_node_inv.len(),
+                );
+            }
+            SpCompressHandle::WithSpqr(Box::new(CompressAndSpqrResult::from_parts(
+                macro_tree,
+                core_spqr,
+                core_node_remap,
+                core_node_inv,
+            )))
+        } else {
+            SpCompressHandle::PlainTree {
+                tree: macro_tree,
+                success,
+            }
+        }
+    } else {
+        SpCompressHandle::PlainTree {
+            tree: macro_tree,
+            success,
+        }
+    };
+    Box::into_raw(Box::new(handle))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn sp_compress_graph_ffi(
     graph: *const Graph,
     contractible_ptr: *const u8,
@@ -1358,6 +2361,7 @@ pub unsafe extern "C" fn sp_compress_graph_ffi(
     } else {
         slice::from_raw_parts(contractible_ptr, contractible_len as usize)
     };
+    let observed_compression = observation_start();
     let cr = match try_compress_degree2_direct_graph(graph, contractible) {
         Some(result) => result,
         None => {
@@ -1373,11 +2377,12 @@ pub unsafe extern "C" fn sp_compress_graph_ffi(
             compress_borrowed(graph.num_nodes() as u32, &edges, contractible)
         }
     };
+    observation_compression_end(observed_compression);
     let success = cr.success;
     let macro_tree = cr.tree;
     let handle = if build_core_spqr != 0 && success {
-        let (core_spqr, core_node_remap, core_node_inv) =
-            build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree);
+        let Some((core_spqr, core_node_remap, core_node_inv)) =
+            build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree) else { return ptr::null_mut(); };
         SpCompressHandle::WithSpqr(Box::new(CompressAndSpqrResult::from_parts(
             macro_tree, core_spqr, core_node_remap, core_node_inv,
         )))
@@ -1781,7 +2786,7 @@ fn narrow_wide_spqr_tree(
     })
 }
 
-fn narrow_wide_spqr_result(
+pub(crate) fn narrow_wide_spqr_result(
     wide_result: &crate::wide::SpqrResult,
     expected_edges: usize,
     inverse_len: usize,
@@ -2180,6 +3185,7 @@ pub unsafe extern "C" fn sp_compress_indexed_ffi(
     let debug_indexed = std::env::var_os("BF_DEBUG_SP_COMPRESS_INDEXED_FFI").is_some();
     let t_compress = Instant::now();
     let mut used_direct_indexed = true;
+    let observed_compression = observation_start();
     let cr = match try_compress_degree2_direct_indexed(n_nodes, src_slice, dst_slice, contr_slice) {
         Some(r) => r,
         None => {
@@ -2195,6 +3201,7 @@ pub unsafe extern "C" fn sp_compress_indexed_ffi(
             compress_borrowed(n_nodes, &edges, contr_slice)
         }
     };
+    observation_compression_end(observed_compression);
     if debug_indexed {
         eprintln!(
             "[sp-compress-indexed-ffi] phase=compress ms={:.3} n_nodes={} edges={} direct={} success={} macros={} core_nodes={} core_edges={} series={} parallel={} fully_sp={}",
@@ -2215,8 +3222,8 @@ pub unsafe extern "C" fn sp_compress_indexed_ffi(
 
     let handle = if build_core_spqr != 0 {
         let t_core_spqr = Instant::now();
-        let (core_spqr, core_node_remap, core_node_inv) =
-            build_core_spqr_parts_fast(n_nodes, &macro_tree);
+        let Some((core_spqr, core_node_remap, core_node_inv)) =
+            build_core_spqr_parts_fast(n_nodes, &macro_tree) else { return ptr::null_mut(); };
         if debug_indexed {
             eprintln!(
                 "[sp-compress-indexed-ffi] phase=build_core_spqr ms={:.3} core_spqr={} remap={} inv={}",
@@ -2262,13 +3269,183 @@ pub unsafe extern "C" fn sp_compress_indexed_ffi_u64(
         return ptr::null_mut();
     };
 
-    if let Some(cr) =
+    let direct = {
+        let _timeline = ReductionObservation::begin();
         try_compress_degree2_direct_indexed_u64(n_nodes, src_slice, dst_slice, contr_slice)
-    {
+    };
+    if let Some(cr) = direct {
         return box_wide_tree(cr.tree, cr.success, build_core_spqr, None);
     }
 
     make_wide_indexed_handle(n_nodes, src_slice, dst_slice, contr_slice, build_core_spqr)
+}
+
+/// Builds the tree of an SP reduction with 64 bit edge ids for the 64 bit query code, without shrinking ids.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_handle_reconstruct_indexed_ffi_u64(
+    handle: *mut SpCompressHandle,
+    src_ptr: *const u64,
+    dst_ptr: *const u64,
+    edges_len: u64,
+) -> *mut crate::ffi::SpqrResult64 {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let owned = Box::from_raw(handle);
+    let SpCompressHandle::WideWithSpqr(result) = *owned else {
+        return ptr::null_mut();
+    };
+    let Some((src, dst, _)) = wide_indexed_slices(
+        src_ptr, dst_ptr, edges_len, ptr::null(), 0,
+    ) else {
+        return ptr::null_mut();
+    };
+    let CompressAndWideSpqrResult { mut macro_tree, core_spqr, core_node_inv } = *result;
+    let Ok(Some(developed)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if macro_tree.stats.input_edges != edges_len
+            || edges_len >= crate::sp_compress::wide::TAG_BIT
+            || src.iter().chain(dst).any(|&v| v >= macro_tree.stats.input_nodes)
+        {
+            return None;
+        }
+        macro_tree.input_endpoints.clear();
+        macro_tree.input_endpoints.extend(src.iter().zip(dst).map(|(&u, &v)| [u, v]));
+        let self_loops = src.iter().zip(dst).enumerate().filter_map(|(i, (&u, &v))| {
+            (u == v).then_some(crate::wide::EdgeId(i as u64))
+        }).collect();
+        // A plain cycle becomes one closed S part, so the core is just a loop with no SPQR tree
+        // That is still valid
+        let closed_series_cycle = macro_tree.core_edges.as_slice().first().is_some_and(|edge| {
+            macro_tree.core_edges.len()==1 && edge.u==edge.v
+                && crate::sp_compress::wide::child_is_macro(edge.child)
+                && macro_tree.macros.get(crate::sp_compress::wide::child_as_macro(edge.child) as usize)
+                    .is_some_and(|node| node.kind==crate::sp_compress::wide::SP_KIND_SERIES
+                        && node.left==node.right)
+        });
+        let tree = match core_spqr {
+            Some(core) if !core.tree.is_empty() => {
+                crate::sp_compress::reconstruct_wide::reconstruct_owned(core.tree, macro_tree, core_node_inv)
+            }
+            _ if macro_tree.stats.fully_sp_reducible != 0 || closed_series_cycle => {
+                crate::sp_compress::reconstruct_wide::reconstruct_fully_reducible_timed(&macro_tree).0
+            }
+            _ => return None,
+        };
+        if tree.is_empty() || tree.edge_to_tree_node.len() != src.len() {
+            return None;
+        }
+        for (i, (&u, &v)) in src.iter().zip(dst).enumerate() {
+            let owner = tree.edge_to_tree_node[i];
+            if (u == v && owner.is_valid()) || (u != v && !owner.is_valid())
+                || (owner.is_valid() && owner.idx() >= tree.len())
+            {
+                return None;
+            }
+        }
+        Some(crate::wide::SpqrResult { tree, self_loops })
+    })) else {
+        return ptr::null_mut();
+    };
+    crate::ffi::make_spqr_result64(developed)
+}
+
+/// First step of the build with 64 bit edge ids. It copies the endpoints into the reduction.
+/// The handle is not freed. After success the caller can free its own columns early.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_handle_attach_endpoints_ffi_u64(
+    handle: *mut SpCompressHandle,
+    src_ptr: *const u64,
+    dst_ptr: *const u64,
+    edges_len: u64,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let SpCompressHandle::WideWithSpqr(result) = &mut *handle else {
+        return false;
+    };
+    let Some((src, dst, _)) = wide_indexed_slices(
+        src_ptr, dst_ptr, edges_len, ptr::null(), 0,
+    ) else {
+        return false;
+    };
+    let macro_tree = &mut result.macro_tree;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if macro_tree.stats.input_edges != edges_len
+            || edges_len >= crate::sp_compress::wide::TAG_BIT
+            || src.iter().chain(dst).any(|&v| v >= macro_tree.stats.input_nodes)
+        {
+            return false;
+        }
+        macro_tree.input_endpoints.clear();
+        macro_tree.input_endpoints.extend(src.iter().zip(dst).map(|(&u, &v)| [u, v]));
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Second half, which takes and frees a handle with endpoints attached and builds the same tree.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_handle_reconstruct_attached_ffi_u64(
+    handle: *mut SpCompressHandle,
+) -> *mut crate::ffi::SpqrResult64 {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let owned = Box::from_raw(handle);
+    let SpCompressHandle::WideWithSpqr(result) = *owned else {
+        return ptr::null_mut();
+    };
+    let CompressAndWideSpqrResult { macro_tree, core_spqr, core_node_inv } = *result;
+    let Ok(Some(developed)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let edges_len = macro_tree.stats.input_edges;
+        if edges_len >= crate::sp_compress::wide::TAG_BIT
+            || macro_tree.input_endpoints.len() as u64 != edges_len
+        {
+            return None;
+        }
+        let edges = macro_tree.input_endpoints.len();
+        let mut loop_bits = vec![0u64; edges / 64 + usize::from(edges % 64 != 0)];
+        let mut self_loops = Vec::new();
+        for (i, &[u, v]) in macro_tree.input_endpoints.iter().enumerate() {
+            if u == v {
+                loop_bits[i / 64] |= 1u64 << (i % 64);
+                self_loops.push(crate::wide::EdgeId(i as u64));
+            }
+        }
+        let closed_series_cycle = macro_tree.core_edges.as_slice().first().is_some_and(|edge| {
+            macro_tree.core_edges.len()==1 && edge.u==edge.v
+                && crate::sp_compress::wide::child_is_macro(edge.child)
+                && macro_tree.macros.get(crate::sp_compress::wide::child_as_macro(edge.child) as usize)
+                    .is_some_and(|node| node.kind==crate::sp_compress::wide::SP_KIND_SERIES
+                        && node.left==node.right)
+        });
+        let tree = match core_spqr {
+            Some(core) if !core.tree.is_empty() => {
+                crate::sp_compress::reconstruct_wide::reconstruct_owned(core.tree, macro_tree, core_node_inv)
+            }
+            _ if macro_tree.stats.fully_sp_reducible != 0 || closed_series_cycle => {
+                crate::sp_compress::reconstruct_wide::reconstruct_fully_reducible_timed(&macro_tree).0
+            }
+            _ => return None,
+        };
+        if tree.is_empty() || tree.edge_to_tree_node.len() != edges {
+            return None;
+        }
+        for i in 0..edges {
+            let is_loop = (loop_bits[i / 64] >> (i % 64)) & 1 != 0;
+            let owner = tree.edge_to_tree_node[i];
+            if (is_loop && owner.is_valid()) || (!is_loop && !owner.is_valid())
+                || (owner.is_valid() && owner.idx() >= tree.len())
+            {
+                return None;
+            }
+        }
+        Some(crate::wide::SpqrResult { tree, self_loops })
+    })) else {
+        return ptr::null_mut();
+    };
+    crate::ffi::make_spqr_result64(developed)
 }
 
 #[no_mangle]
@@ -2825,8 +4002,8 @@ pub unsafe extern "C" fn sp_compress_reconstruct_graph_ffi(
         return Box::into_raw(Box::new(crate::build_spqr(graph)));
     }
     populate_graph_input_endpoints(&mut macro_tree, graph);
-    let (core_spqr, core_node_remap, core_node_inv) =
-        build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree);
+    let Some((core_spqr, core_node_remap, core_node_inv)) =
+        build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree) else { return ptr::null_mut(); };
     let result =
         CompressAndSpqrResult::from_parts(macro_tree, core_spqr, core_node_remap, core_node_inv);
     let tree = crate::sp_compress::reconstruct::reconstruct_from_compress_result(&result);
@@ -2887,8 +4064,8 @@ pub unsafe extern "C" fn sp_compress_reconstruct_graph_with_stats_ffi(
         return Box::into_raw(Box::new(crate::build_spqr(graph)));
     }
     populate_graph_input_endpoints(&mut macro_tree, graph);
-    let (core_spqr, core_node_remap, core_node_inv) =
-        build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree);
+    let Some((core_spqr, core_node_remap, core_node_inv)) =
+        build_core_spqr_parts_fast(graph.num_nodes() as u32, &macro_tree) else { return ptr::null_mut(); };
     let result =
         CompressAndSpqrResult::from_parts(macro_tree, core_spqr, core_node_remap, core_node_inv);
     let tree = crate::sp_compress::reconstruct::reconstruct_from_compress_result(&result);
@@ -3649,6 +4826,186 @@ mod tests {
     }
 
     #[test]
+    fn edge64_consuming_reconstruction_matches_borrowed_reference_columns() {
+        let mut cases: Vec<(u64,Vec<(u64,u64)>)> = vec![
+            (4,vec![(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (5,vec![(0,4),(4,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (5,vec![(0,4),(4,1),(0,2),(0,3),(1,2),(1,3),(2,3),(2,2)]),
+        ];
+        for rim in [3u64,4,7,16,31] {
+            for subdivide_all in [false,true] {
+                let mut nodes=rim+1;
+                let mut edges=Vec::new();
+                for v in 0..rim {
+                    for (u,w) in [(0,v+1),(v+1,(v+1)%rim+1)] {
+                        if subdivide_all || (u==0 && w==1) {
+                            let mid=nodes;nodes+=1;
+                            edges.push((u,mid));edges.push((mid,w));
+                        } else {edges.push((u,w));}
+                    }
+                }
+                cases.push((nodes,edges));
+            }
+        }
+        for (nodes,edges) in cases {
+            let src:Vec<_>=edges.iter().map(|e|e.0).collect();
+            let dst:Vec<_>=edges.iter().map(|e|e.1).collect();
+            let mut mask=vec![0u8;nodes as usize];
+            for &(u,v) in &edges {mask[u as usize]+=1;mask[v as usize]+=1;}
+            for d in &mut mask {*d=u8::from(*d==2);}
+            unsafe {
+                let build=||sp_compress_indexed_ffi_u64(nodes,src.as_ptr(),dst.as_ptr(),
+                    src.len() as u64,mask.as_ptr(),mask.len() as u64,1);
+                let handle=build();assert!(!handle.is_null());
+                let SpCompressHandle::WideWithSpqr(mut reference)=*Box::from_raw(handle) else {
+                    panic!("reference requires the 64-bit-edge owner");
+                };
+                reference.macro_tree.input_endpoints=src.iter().zip(&dst).map(|(&u,&v)|[u,v]).collect();
+                let core=reference.core_spqr.as_ref().expect("residual rigid core");
+                assert!(!core.tree.is_empty());
+                let inverse=if reference.core_node_inv.is_empty() {
+                    &reference.macro_tree.core_nodes
+                } else {&reference.core_node_inv};
+                let expected=crate::sp_compress::reconstruct_wide::reconstruct(
+                    &core.tree,&reference.macro_tree,inverse);
+                drop(reference);
+                let found=sp_compress_handle_reconstruct_indexed_ffi_u64(
+                    build(),src.as_ptr(),dst.as_ptr(),src.len() as u64);
+                assert!(!found.is_null());
+                assert!(expected==*crate::ffi::spqr_result_tree_u64(found),
+                    "consuming tree columns differ for nodes={nodes},edges={edges:?}");
+                crate::ffi::spqr_result_free_u64(found);
+            }
+        }
+    }
+
+    #[test]
+    fn edge64_consumed_indexed_handle_preserves_every_source_edge() {
+        let cases: &[(u64,&[(u64,u64)])]=&[
+            (5,&[(0,4),(4,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (4,&[(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (4,&[(0,1),(1,2),(2,3),(3,0)]),
+            (3,&[(0,1),(0,1),(0,2),(2,1)]),
+            (4,&[(0,1),(0,2),(0,3),(1,2),(1,3),(2,3),(2,2)]),
+        ];
+        for &(nodes,edges) in cases {
+            let src: Vec<_>=edges.iter().map(|e|e.0).collect();
+            let dst: Vec<_>=edges.iter().map(|e|e.1).collect();
+            let mut mask=vec![0u8;nodes as usize];
+            for &(u,v) in edges {mask[u as usize]+=1;mask[v as usize]+=1;}
+            for degree in &mut mask {*degree=u8::from(*degree==2);}
+            unsafe {
+                let h=sp_compress_indexed_ffi_u64(nodes,src.as_ptr(),dst.as_ptr(),edges.len() as u64,
+                    mask.as_ptr(),mask.len() as u64,1);
+                assert!(!h.is_null() && sp_compress_success(h)!=0);
+                let result=sp_compress_handle_reconstruct_indexed_ffi_u64(h,src.as_ptr(),dst.as_ptr(),edges.len() as u64);
+                assert!(!result.is_null(),"source {edges:?}");
+                let tree=&*crate::ffi::spqr_result_tree_u64(result);
+                let mut seen=vec![0;edges.len()];
+                for n in 0..tree.len() {
+                    let id=crate::wide::TreeNodeId(n as u64);
+                    let mapping=tree.node_mapping_slice(id);
+                    for e in tree.skeleton_edges_slice(id) {
+                        if !e.real_edge.is_valid() {continue;}
+                        let source=edges[e.real_edge.idx()];
+                        let found=(mapping[e.src.idx()].0,mapping[e.dst.idx()].0);
+                        assert!(found==source || found==(source.1,source.0));
+                        seen[e.real_edge.idx()]+=1;
+                    }
+                }
+                for (i,&(u,v)) in edges.iter().enumerate() {assert_eq!(seen[i],if u==v {0}else{1});}
+                crate::ffi::spqr_result_free_u64(result);
+            }
+        }
+    }
+
+    #[test]
+    fn edge64_attached_endpoints_develop_the_same_tree_and_loops() {
+        let cases: &[(u64,&[(u64,u64)])]=&[
+            (5,&[(0,4),(4,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (4,&[(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]),
+            (4,&[(0,1),(1,2),(2,3),(3,0)]),
+            (3,&[(0,1),(0,1),(0,2),(2,1)]),
+            (4,&[(0,1),(0,2),(0,3),(1,2),(1,3),(2,3),(2,2)]),
+            (4,&[(0,1),(1,1),(0,2),(0,3),(1,2),(1,3),(2,3),(3,3)]),
+        ];
+        for &(nodes,edges) in cases {
+            let src: Vec<_>=edges.iter().map(|e|e.0).collect();
+            let dst: Vec<_>=edges.iter().map(|e|e.1).collect();
+            let mut mask=vec![0u8;nodes as usize];
+            for &(u,v) in edges {mask[u as usize]+=1;mask[v as usize]+=1;}
+            for degree in &mut mask {*degree=u8::from(*degree==2);}
+            unsafe {
+                let make=||sp_compress_indexed_ffi_u64(nodes,src.as_ptr(),dst.as_ptr(),edges.len() as u64,
+                    mask.as_ptr(),mask.len() as u64,1);
+                let one=sp_compress_handle_reconstruct_indexed_ffi_u64(make(),src.as_ptr(),dst.as_ptr(),edges.len() as u64);
+                let h=make();
+                assert!(sp_compress_handle_attach_endpoints_ffi_u64(h,src.as_ptr(),dst.as_ptr(),edges.len() as u64));
+                // the caller's columns are no longer needed, so use copies and drop them
+                let two=sp_compress_handle_reconstruct_attached_ffi_u64(h);
+                assert_eq!(one.is_null(),two.is_null(),"{edges:?}");
+                if !one.is_null() {
+                    assert!(*crate::ffi::spqr_result_tree_u64(one)==*crate::ffi::spqr_result_tree_u64(two),"{edges:?}");
+                    let (mut a,mut b)=(0u64,0u64);
+                    let la=crate::ffi::spqr_result_self_loops_u64(one,&mut a);
+                    let lb=crate::ffi::spqr_result_self_loops_u64(two,&mut b);
+                    assert_eq!(std::slice::from_raw_parts(la,a as usize),std::slice::from_raw_parts(lb,b as usize));
+                    crate::ffi::spqr_result_free_u64(one);crate::ffi::spqr_result_free_u64(two);
+                }
+            }
+        }
+        unsafe {
+            let src=[0u64,0,0,1,1,2];let dst=[1u64,2,3,2,3,3];let mask=[0u8;4];
+            let h=sp_compress_indexed_ffi_u64(4,src.as_ptr(),dst.as_ptr(),6,mask.as_ptr(),4,1);
+            assert!(!sp_compress_handle_attach_endpoints_ffi_u64(h,src.as_ptr(),dst.as_ptr(),5));
+            let wrong=[1u64,2,4,2,3,3];
+            assert!(!sp_compress_handle_attach_endpoints_ffi_u64(h,src.as_ptr(),wrong.as_ptr(),6));
+            assert!(!sp_compress_handle_attach_endpoints_ffi_u64(ptr::null_mut(),src.as_ptr(),dst.as_ptr(),6));
+            // unattached endpoints are refused instead of building a wrong tree
+            let fresh=sp_compress_indexed_ffi_u64(4,src.as_ptr(),dst.as_ptr(),6,mask.as_ptr(),4,1);
+            let SpCompressHandle::WideWithSpqr(r)=&mut *fresh else {panic!("64-bit-edge owner")};
+            r.macro_tree.input_endpoints.clear();
+            assert!(sp_compress_handle_reconstruct_attached_ffi_u64(fresh).is_null());
+            sp_compress_free(h);
+        }
+    }
+
+    #[test]
+    fn logical_plan_heap_bytes_counts_the_retained_owner() {
+        use crate::sp_compress::types::InputEdge;
+        let edges=[(0u32,1u32),(1,2),(0,2),(0,3),(1,3),(2,3)];
+        let input: Vec<InputEdge>=edges.iter().enumerate().map(|(i,&(u,v))| InputEdge{
+            u: crate::NodeId(u), v: crate::NodeId(v), original_edge_id: crate::EdgeId(i as u32)}).collect();
+        let contractible=[0u8;4];
+        unsafe {
+            assert_eq!(sp_compress_logical_plan_heap_bytes(ptr::null()),0);
+            let h=sp_compress_direct_input_edges_ffi(4,input.as_ptr(),6,5,contractible.as_ptr(),4,1);
+            assert!(!h.is_null());
+            let plan=sp_compress_handle_into_packed_wide_logical_plan_ffi(h);
+            assert!(!plan.is_null());
+            let bytes=sp_compress_logical_plan_heap_bytes(plan);
+            // at least the SpCompressLogicalPlan struct, its boxed data and the 6 endpoints
+            assert!(bytes >= (std::mem::size_of::<SpCompressLogicalPlan>() + 6*8) as u64, "{bytes}");
+            sp_compress_logical_plan_free(plan);
+        }
+    }
+
+    #[test]
+    fn edge64_consumed_indexed_handle_rejects_wrong_binding() {
+        let src=[0,0,0,1,1,2];let dst=[1,2,3,2,3,3];let mask=[0u8;4];
+        unsafe {
+            let make=||sp_compress_indexed_ffi_u64(4,src.as_ptr(),dst.as_ptr(),6,mask.as_ptr(),4,1);
+            assert!(sp_compress_handle_reconstruct_indexed_ffi_u64(make(),src.as_ptr(),dst.as_ptr(),5).is_null());
+            let wrong=[1,2,4,2,3,3];
+            assert!(sp_compress_handle_reconstruct_indexed_ffi_u64(make(),src.as_ptr(),wrong.as_ptr(),6).is_null());
+            assert!(sp_compress_handle_reconstruct_indexed_ffi_u64(make(),ptr::null(),dst.as_ptr(),6).is_null());
+            assert!(sp_compress_handle_reconstruct_indexed_ffi_u64(ptr::null_mut(),src.as_ptr(),dst.as_ptr(),6).is_null());
+            let plain=sp_compress_indexed_ffi_u64(4,src.as_ptr(),dst.as_ptr(),6,mask.as_ptr(),4,0);
+            assert!(sp_compress_handle_reconstruct_indexed_ffi_u64(plain,src.as_ptr(),dst.as_ptr(),6).is_null());
+        }
+    }
+
+    #[test]
     fn ffi64_downcasts_when_block_fits_u32() {
         let edges = [
             InputEdge64 {
@@ -4238,6 +5595,417 @@ mod tests {
             assert!(!inv.is_null());
 
             sp_compress_free(h);
+        }
+    }
+
+    #[test]
+    fn logical_readers_match_legacy_and_keep_independent_views() {
+        let mut cases = vec![
+            (5u32, vec![(0u32, 2u32), (2, 1), (0, 3), (3, 1), (0, 4), (4, 1)], vec![0, 0, 1, 1, 1]),
+            (3u32, vec![(0u32, 1u32), (1, 2), (2, 0)], vec![1u8; 3]),
+            (
+                4u32,
+                vec![(0u32, 1u32), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+                vec![0u8; 4],
+            ),
+            (
+                6u32,
+                vec![
+                    (0u32, 1u32), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3),
+                    (0, 4), (0, 5), (1, 4), (1, 5), (4, 5),
+                ],
+                vec![0u8; 6],
+            ),
+        ];
+        // Random connected cycles with chords give S, P and R nodes and parallel edges, for 32 and 64 bit ids
+        let mut seed = 0x7819531u64;
+        for trial in 0..64u32 {
+            let n = 4 + trial % 24;
+            let mut edges: Vec<_> = (0..n).map(|v| (v, (v + 1) % n)).collect();
+            for _ in 0..(trial % (n + 1)) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let a = ((seed >> 32) as u32) % n;
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let b = ((seed >> 32) as u32) % n;
+                if a != b { edges.push((a,b)); }
+            }
+            let mut degrees = vec![0u32; n as usize];
+            for &(a,b) in &edges { degrees[a as usize] += 1; degrees[b as usize] += 1; }
+            let contractible = degrees.into_iter().map(|d| u8::from(d == 2)).collect();
+            cases.push((n, edges, contractible));
+        }
+        unsafe {
+            assert!(!sp_compress_logical_plan_prepare_readers_ffi(ptr::null_mut()));
+            sp_compress_logical_reader_free_ffi(ptr::null_mut());
+            let mut count = 123;
+            assert!(sp_compress_logical_plan_parent_edges_ffi(ptr::null(), false, &mut count).is_null());
+            assert_eq!(count, 0);
+            let mut recipe = [123u32; 7];
+            assert!(!sp_compress_logical_leaf_triangle_ffi(ptr::null(), 0, recipe.as_mut_ptr()));
+            assert_eq!(recipe, [123; 7]);
+            assert!(!sp_compress_logical_parallel_poles_ffi(ptr::null(), 0, recipe.as_mut_ptr()));
+            assert_eq!(recipe, [123; 7]);
+            let mut parallel = [123u32; 8];
+            assert_eq!(sp_compress_logical_parallel_three_ffi(ptr::null(),0,parallel.as_mut_ptr()),0);
+            assert_eq!(parallel,[123;8]);
+        }
+        for (n_nodes, endpoints, contractible) in cases {
+            let edges: Vec<InputEdge> = endpoints.into_iter().enumerate()
+                .map(|(edge, (u, v))| InputEdge {
+                    u: NodeId(u), v: NodeId(v), original_edge_id: EdgeId(edge as u32),
+                }).collect();
+            // test both id widths without copying the SP compression data into a reader
+            for backing in [0u32, 1, 2] {
+                let compact = backing == 1;
+                unsafe {
+                    let plan = if compact {
+                        sp_compress_compact_logical_plan_ffi(
+                            n_nodes, edges.as_ptr(), edges.len() as u32,
+                            edges.len() as u32 - 1, contractible.as_ptr(),
+                            contractible.len() as u32,
+                        )
+                    } else {
+                        let compressed = sp_compress_ffi(
+                            n_nodes, edges.as_ptr(), edges.len() as u32,
+                            edges.len() as u32 - 1, contractible.as_ptr(),
+                            contractible.len() as u32, 1,
+                        );
+                        assert!(!compressed.is_null());
+                        if backing == 2 {
+                            sp_compress_handle_into_packed_wide_logical_plan_ffi(compressed)
+                        } else { sp_compress_handle_into_logical_plan_ffi(compressed) }
+                    };
+                    assert!(!plan.is_null(), "logical fixture n={n_nodes}, compact={compact}, edges={edges:?}");
+                    let mut native = std::mem::MaybeUninit::<SpCompressNativeMacroView>::uninit();
+                    assert!(!sp_compress_logical_plan_native_macro_view_ffi(ptr::null(), native.as_mut_ptr()));
+                    assert!(!sp_compress_logical_plan_native_macro_view_ffi(plan, ptr::null_mut()));
+                    assert!(sp_compress_logical_plan_native_macro_view_ffi(plan, native.as_mut_ptr()));
+                    let native = native.assume_init();
+                    assert_eq!(native.packed, backing);
+                    let mut native_owners = vec![u32::MAX; native.tree.macros_len as usize];
+                    assert!(!sp_compress_logical_macro_p_owners_ffi(ptr::null(), native_owners.as_mut_ptr(), native_owners.len() as u32));
+                    assert!(sp_compress_logical_macro_p_owners_ffi(plan, native_owners.as_mut_ptr(), native_owners.len() as u32));
+                    assert_eq!(native.tree.stats.input_nodes, n_nodes);
+                    assert_eq!(native.tree.input_endpoints_len, 2 * edges.len() as u64);
+                    for (i, e) in edges.iter().enumerate() {
+                        assert_eq!(*native.tree.input_endpoints_ptr.add(2*i), e.u.0);
+                        assert_eq!(*native.tree.input_endpoints_ptr.add(2*i+1), e.v.0);
+                    }
+                    for i in 0..native.tree.macros_len as usize {
+                        let (kind, left, right, begin, len) = if native.packed != 0 {
+                            let m = &*native.packed_macros.add(i);
+                            (m.kind, m.left, m.right, u64::from(m.children_offset), u64::from(m.children_count))
+                        } else {
+                            let m = &*native.tree.macros_ptr.add(i);
+                            (m.kind, m.left, m.right, m.children_offset, m.children_count)
+                        };
+                        assert!(kind == 1 || kind == 2);
+                        assert!(left < n_nodes && right < n_nodes);
+                        assert!(begin + len <= native.tree.children_len);
+                    }
+                    let first = sp_compress_logical_reader_create_ffi();
+                    let second = sp_compress_logical_reader_create_ffi();
+                    assert!(!first.is_null() && !second.is_null());
+                    let unprepared = sp_compress_logical_reader_materialize_skeleton_ffi(
+                        plan, first, 0,
+                    );
+                    assert_eq!(unprepared.node_count, 0);
+                    assert!(unprepared.mapping_ptr.is_null());
+                    assert!(unprepared.edges_ptr.is_null());
+                    let mut count = 123;
+                    assert!(sp_compress_logical_plan_parent_edges_ffi(plan, false, &mut count).is_null());
+                    assert_eq!(count, 0);
+                    let mut recipe = [123u32; 7];
+                    assert!(!sp_compress_logical_leaf_triangle_ffi(plan, 0, recipe.as_mut_ptr()));
+                    assert_eq!(recipe, [123; 7]);
+                    assert!(sp_compress_logical_plan_prepare_readers_ffi(plan));
+                    assert!(sp_compress_logical_plan_prepare_readers_ffi(plan));
+                    let node_count = sp_compress_logical_plan_get_view(plan).node_count;
+                    assert!(node_count > 0);
+                    for (id, &owner) in native_owners.iter().enumerate() {
+                        if owner == u32::MAX { continue; }
+                        assert!(owner < node_count);
+                        let mut poles = [u32::MAX; 2];
+                        assert!(sp_compress_logical_parallel_poles_ffi(plan, owner, poles.as_mut_ptr()));
+                        let mut expected = if native.packed != 0 {
+                            let m = &*native.packed_macros.add(id); [m.left, m.right]
+                        } else {
+                            let m = &*native.tree.macros_ptr.add(id); [m.left, m.right]
+                        };
+                        poles.sort_unstable(); expected.sort_unstable();
+                        assert_eq!(poles, expected, "native macro P owner id={id} compact={compact}");
+                    }
+                    for reciprocal in [false, true] {
+                        let values = sp_compress_logical_plan_parent_edges_ffi(plan, reciprocal, &mut count);
+                        assert!(!values.is_null());
+                        assert_eq!(count, node_count);
+                        let metadata = sp_compress_logical_plan_get_view(plan);
+                        let parents = slice::from_raw_parts(metadata.node_parents_ptr, node_count as usize);
+                        for node in 0..node_count {
+                            let edge = *values.add(node as usize);
+                            if node == metadata.root { assert_eq!(edge, u32::MAX); continue; }
+                            let target = if reciprocal { parents[node as usize] } else { node };
+                            let sk = sp_compress_logical_reader_materialize_skeleton_ffi(plan, first, target);
+                            assert!(edge < sk.edges_len);
+                            let entry = *sk.edges_ptr.add(edge as usize);
+                            assert_eq!(entry.neighbor_tree_node, if reciprocal { node } else { parents[node as usize] });
+                        }
+                    }
+
+                    // build the expected result before any shared borrow
+                    let expected: Vec<_> = (0..node_count).map(|node| {
+                        let view = sp_compress_logical_plan_materialize_skeleton_ffi(plan, node);
+                        assert!(view.node_count > 0 && view.edges_len > 0);
+                        (
+                            slice::from_raw_parts(view.mapping_ptr, view.mapping_len as usize).to_vec(),
+                            slice::from_raw_parts(view.edges_ptr, view.edges_len as usize).to_vec(),
+                        )
+                    }).collect();
+                    let mut membership_len = 0;
+                    let membership_ptr = sp_compress_logical_real_edge_s_memberships_ffi(plan, &mut membership_len);
+                    assert_eq!(membership_len as usize, edges.len());
+                    assert!(!membership_ptr.is_null());
+                    let membership = slice::from_raw_parts(membership_ptr, membership_len as usize);
+                    let metadata = sp_compress_logical_plan_get_view(plan);
+                    let types = slice::from_raw_parts(metadata.node_types_ptr, node_count as usize);
+                    for (i, edge) in edges.iter().enumerate() {
+                        let brute = expected.iter().enumerate().any(|(owner, (mapping, _))|
+                            types[owner] == 0 && mapping.contains(&edge.u.0) && mapping.contains(&edge.v.0));
+                        assert_eq!(membership[i], u8::from(brute), "real edge {i}, n={n_nodes}, compact={compact}");
+                    }
+                    let mut direct_parallel = 0;
+                    for node in 0..node_count {
+                        let mut recipe = [123u32; 8];
+                        let parent = sp_compress_logical_parallel_three_ffi(plan,node,recipe.as_mut_ptr());
+                        if parent == 0 { assert_eq!(recipe,[123;8]); continue; }
+                        direct_parallel += 1;
+                        let (mapping, edges) = &expected[node as usize];
+                        assert_eq!(&recipe[..2],mapping.as_slice());
+                        assert_eq!(edges.len(),3);
+                        for (i,e) in edges.iter().enumerate() {
+                            assert_eq!((e.source,e.target),(0,1));
+                            assert_eq!(recipe[2+2*i],e.neighbor_tree_node);
+                            assert_eq!(recipe[3+2*i],if e.neighbor_tree_node == u32::MAX {
+                                e.real_edge
+                            } else { e.neighbor_edge_index });
+                        }
+                        let parents = slice::from_raw_parts(metadata.node_parents_ptr,node_count as usize);
+                        let want = edges.iter().position(|e| e.neighbor_tree_node != u32::MAX &&
+                            e.neighbor_tree_node == parents[node as usize]).map_or(4, |i| i as u8+1);
+                        assert_eq!(parent,want);
+                    }
+                    let mut direct_triangles = 0u32;
+                    for node in 0..node_count {
+                        let mut recipe = [123u32; 7];
+                        if !sp_compress_logical_leaf_triangle_ffi(plan, node, recipe.as_mut_ptr()) {
+                            assert_eq!(recipe, [123; 7]);
+                            continue;
+                        }
+                        direct_triangles += 1;
+                        let (mapping, edges) = &expected[node as usize];
+                        assert_eq!(mapping.len(), 3);
+                        assert_eq!(edges.len(), 3);
+                        for (i, (a,b)) in [(0usize,1usize),(1,2),(0,2)].into_iter().enumerate() {
+                            let e = edges[i];
+                            let mut want = [recipe[a], recipe[b]];
+                            want.sort_unstable();
+                            assert_eq!([mapping[e.source as usize],mapping[e.target as usize]], want);
+                            if i < 2 { assert_eq!(e.real_edge, recipe[3+i]); }
+                            else {
+                                assert_eq!(e.real_edge, u32::MAX);
+                                assert_eq!(e.neighbor_tree_node, recipe[5]);
+                                assert_eq!(e.neighbor_edge_index, recipe[6]);
+                            }
+                        }
+                    }
+                    if n_nodes == 5 && edges.len() == 6 && edges[0].v.0 == 2 {
+                        assert!(direct_triangles >= 2);
+                        assert!(direct_parallel >= 1, "three-branch theta must exercise direct P");
+                    }
+                    for node in 0..node_count {
+                        let view = sp_compress_logical_reader_materialize_skeleton_ffi(plan, first, node);
+                        assert_eq!(slice::from_raw_parts(view.mapping_ptr, view.mapping_len as usize),
+                                   expected[node as usize].0.as_slice());
+                        assert_eq!(slice::from_raw_parts(view.edges_ptr, view.edges_len as usize),
+                                   expected[node as usize].1.as_slice());
+                        // Test builds compare each cycle edge and twin with the general skeleton reader
+                        let cycle = sp_compress_logical_reader_series_cycle_ffi(plan, first, node);
+                        if cycle.node_count != 0 {
+                            assert_eq!(cycle.edges_len,cycle.node_count);
+                            assert_eq!(cycle.node_count as usize,expected[node as usize].0.len());
+                        }
+                    }
+                    let held = sp_compress_logical_reader_materialize_skeleton_ffi(plan, first, 0);
+                    for node in (0..node_count).rev().cycle().take(node_count as usize * 3) {
+                        let view = sp_compress_logical_reader_materialize_skeleton_ffi(plan, second, node);
+                        assert_eq!(slice::from_raw_parts(view.edges_ptr, view.edges_len as usize),
+                                   expected[node as usize].1.as_slice());
+                    }
+                    sp_compress_logical_reader_free_ffi(second);
+                    assert_eq!(slice::from_raw_parts(held.mapping_ptr, held.mapping_len as usize),
+                               expected[0].0.as_slice());
+                    assert_eq!(slice::from_raw_parts(held.edges_ptr, held.edges_len as usize),
+                               expected[0].1.as_slice());
+
+                    for (candidate_plan, candidate_reader, node) in [
+                        (ptr::null(), first, 0),
+                        (plan as *const SpCompressLogicalPlan, ptr::null_mut(), 0),
+                        (plan as *const SpCompressLogicalPlan, first, node_count),
+                        (plan as *const SpCompressLogicalPlan, first, u32::MAX),
+                    ] {
+                        let invalid = sp_compress_logical_reader_materialize_skeleton_ffi(
+                            candidate_plan, candidate_reader, node,
+                        );
+                        assert_eq!(invalid.node_count, 0);
+                        assert_eq!(invalid.mapping_len, 0);
+                        assert_eq!(invalid.edges_len, 0);
+                        assert!(invalid.mapping_ptr.is_null() && invalid.edges_ptr.is_null());
+                    }
+                    assert!((*first).scratch.mapping().is_empty());
+                    assert!((*first).scratch.edges().is_empty());
+                    sp_compress_logical_reader_free_ffi(first);
+
+                    // a shared reference shows the plan is Sync, and each thread makes and frees its own reader
+                    let shared: &SpCompressLogicalPlan = &*plan;
+                    std::thread::scope(|scope| {
+                        for _ in 0..4 {
+                            let expected = &expected;
+                            scope.spawn(move || {
+                                let reader = sp_compress_logical_reader_create_ffi();
+                                assert!(!reader.is_null());
+                                for node in (0..node_count).cycle().take(node_count as usize * 4) {
+                                    let view = sp_compress_logical_reader_materialize_skeleton_ffi(
+                                        shared, reader, node,
+                                    );
+                                    assert_eq!(slice::from_raw_parts(view.mapping_ptr, view.mapping_len as usize),
+                                               expected[node as usize].0.as_slice());
+                                    assert_eq!(slice::from_raw_parts(view.edges_ptr, view.edges_len as usize),
+                                               expected[node as usize].1.as_slice());
+                                }
+                                sp_compress_logical_reader_free_ffi(reader);
+                            });
+                        }
+                    });
+                    sp_compress_logical_plan_free(plan);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_logical_plan_covers_cycle_rigid_core_and_exact_twins() {
+        let mut cases = vec![
+            (3u32, vec![(0u32, 1u32), (1, 2), (2, 0)], vec![1u8; 3], false),
+            (
+                4u32,
+                vec![(0u32, 1u32), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+                vec![0u8; 4],
+                false,
+            ),
+            // two K4s share the pair {0,1}, so the tree must have real virtual edges between parent and child
+            (
+                6u32,
+                vec![
+                    (0u32, 1u32), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3),
+                    (0, 4), (0, 5), (1, 4), (1, 5), (4, 5),
+                ],
+                vec![0u8; 6],
+                true,
+            ),
+        ];
+
+        // a big wheel with split spokes tests the R core and the S/core twins together
+        let rim = 6000u32;
+        let mut large_edges = Vec::new();
+        let mut next_node = rim + 1;
+        for node in 1..=rim {
+            large_edges.push((node, if node == rim { 1 } else { node + 1 }));
+            if node % 31 == 0 {
+                large_edges.extend([(0, next_node), (next_node, node)]);
+                next_node += 1;
+            } else {
+                large_edges.push((0, node));
+            }
+        }
+        let mut contractible = vec![0u8; next_node as usize];
+        contractible[(rim + 1) as usize..].fill(1);
+        cases.push((next_node, large_edges, contractible, true));
+
+        for (n_nodes, endpoints, contractible, expect_virtual) in cases {
+            let edges: Vec<InputEdge> = endpoints
+                .into_iter()
+                .enumerate()
+                .map(|(edge, (u, v))| InputEdge {
+                    u: NodeId(u), v: NodeId(v), original_edge_id: EdgeId(edge as u32),
+                })
+                .collect();
+            unsafe {
+                let plan = sp_compress_compact_logical_plan_ffi(
+                    n_nodes, edges.as_ptr(), edges.len() as u32,
+                    edges.len() as u32 - 1, contractible.as_ptr(),
+                    contractible.len() as u32,
+                );
+                assert!(!plan.is_null());
+                let view = sp_compress_logical_plan_get_view(plan);
+                assert!(view.node_count > 0);
+
+                let mut mappings = Vec::with_capacity(view.node_count as usize);
+                let mut skeletons = Vec::with_capacity(view.node_count as usize);
+                for node in 0..view.node_count {
+                    let skeleton =
+                        sp_compress_logical_plan_materialize_skeleton_ffi(plan, node);
+                    assert!(skeleton.node_count > 0);
+                    assert!(skeleton.edges_len > 0);
+                    mappings.push(slice::from_raw_parts(
+                        skeleton.mapping_ptr, skeleton.mapping_len as usize).to_vec());
+                    skeletons.push(slice::from_raw_parts(
+                        skeleton.edges_ptr, skeleton.edges_len as usize).to_vec());
+                }
+
+                let mut virtual_incidences = 0usize;
+                let mut seen_real = vec![false; edges.len()];
+                for (node, skeleton) in skeletons.iter().enumerate() {
+                    for (edge_index, edge) in skeleton.iter().enumerate() {
+                        if edge.neighbor_tree_node == crate::INVALID {
+                            assert_eq!(edge.neighbor_edge_index, crate::INVALID);
+                            let real = edge.real_edge as usize;
+                            assert!(!seen_real[real]);
+                            seen_real[real] = true;
+                            let mut actual = [mappings[node][edge.source as usize],
+                                              mappings[node][edge.target as usize]];
+                            let mut expected = [edges[real].u.0, edges[real].v.0];
+                            actual.sort_unstable();
+                            expected.sort_unstable();
+                            assert_eq!(actual, expected);
+                            continue;
+                        }
+                        virtual_incidences += 1;
+                        let neighbor = edge.neighbor_tree_node as usize;
+                        let neighbor_edge = edge.neighbor_edge_index as usize;
+                        let twin = skeletons.get(neighbor)
+                            .and_then(|values| values.get(neighbor_edge))
+                            .expect("compact virtual twin index outside neighbor skeleton");
+                        assert_eq!(twin.neighbor_tree_node, node as u32);
+                        assert_eq!(twin.neighbor_edge_index, edge_index as u32);
+
+                        let mut endpoints = [mappings[node][edge.source as usize],
+                                             mappings[node][edge.target as usize]];
+                        let mut twin_endpoints = [mappings[neighbor][twin.source as usize],
+                                                  mappings[neighbor][twin.target as usize]];
+                        endpoints.sort_unstable();
+                        twin_endpoints.sort_unstable();
+                        assert_eq!(endpoints, twin_endpoints);
+                    }
+                }
+                assert_eq!(virtual_incidences,
+                           2usize * (view.node_count as usize - 1));
+                assert!(seen_real.iter().all(|&seen| seen));
+                if expect_virtual {
+                    assert!(view.node_count > 1);
+                    assert!(virtual_incidences > 0);
+                }
+                sp_compress_logical_plan_free(plan);
+            }
         }
     }
 }

@@ -339,7 +339,6 @@ impl DenseU40 {
 #[derive(Clone, Copy, Debug)]
 enum EdgeColumn<'a> {
     Plain(&'a [u64]),
-    U32(&'a [u32]),
     Packed { low: &'a [u32], high: &'a [u8] },
 }
 
@@ -348,7 +347,6 @@ impl EdgeColumn<'_> {
     fn len(self) -> usize {
         match self {
             Self::Plain(values) => values.len(),
-            Self::U32(values) => values.len(),
             Self::Packed { low, high } => low.len().min(high.len()),
         }
     }
@@ -357,7 +355,6 @@ impl EdgeColumn<'_> {
     fn get(self, index: usize) -> u64 {
         match self {
             Self::Plain(values) => values[index],
-            Self::U32(values) => values[index] as u64,
             Self::Packed { low, high } => low[index] as u64 | ((high[index] as u64) << 32),
         }
     }
@@ -559,21 +556,6 @@ impl<'a> WideCsrGraph<'a> {
                 low: dst_low,
                 high: dst_high,
             },
-            workers,
-        )
-    }
-
-    pub(crate) fn from_u32_edge_arrays(
-        num_nodes: u64,
-        src: &'a [u32],
-        dst: &'a [u32],
-        workers: usize,
-    ) -> Result<Self, WideBCTreeError> {
-        let workers = csr_worker_count(src.len(), workers);
-        Self::from_columns(
-            num_nodes,
-            EdgeColumn::U32(src),
-            EdgeColumn::U32(dst),
             workers,
         )
     }
@@ -1393,17 +1375,6 @@ impl WideBCTree {
         Ok(Self::build_with_storage(&graph, packed, false, false, true))
     }
 
-    pub(crate) fn from_u32_edge_arrays_cyclic_compact(
-        num_nodes: u64,
-        src: &[u32],
-        dst: &[u32],
-        workers: usize,
-    ) -> Result<Self, WideBCTreeError> {
-        let graph = WideCsrGraph::from_u32_edge_arrays(num_nodes, src, dst, workers)?;
-        let packed = num_nodes <= DFS_PACKED_MAX && graph.num_edges() <= DFS_PACKED_MAX;
-        Ok(Self::build_with_storage(&graph, packed, false, false, true))
-    }
-
     #[inline]
     pub fn num_blocks(&self) -> usize {
         self.blocks.len()
@@ -1861,6 +1832,9 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
                     && self.time.checked_sub(1) == Some(self.graph.num_nodes)
                     && !self.preserve_edge_order
                     && (!self.skip_bridges || self.edge_stack.len() > 1)
+                    // skipped bridges may have seen vertices outside this block, so keep them out of its identity maps
+                    && (!self.skip_bridges
+                        || self.edge_stack.len() == self.graph.non_loop_edge_count())
                     && (frame.next..end).all(|index| {
                         let (neighbor, _) = self.graph.adjacency_at(parent, index);
                         self.disc.get(neighbor as usize) != 0
@@ -2052,7 +2026,8 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
         } else {
             let block_record = self.blocks[block as usize];
             let edge_end = block_record.edge_start + block_record.edge_count;
-            let mut local_node = 0;
+            // counts vertices. Blocks with 64 bit ids can have more than i32::MAX of them
+            let mut local_node: usize = 0;
             for index in block_record.edge_start..edge_end {
                 let edge = self.block_edge_at(index);
                 let (source, target) = self.graph.edge_endpoints(edge);
@@ -2063,7 +2038,7 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
                 }
             }
             assert_eq!(
-                local_node as usize, node_count,
+                local_node, node_count,
                 "BC-tree block node count changed"
             );
         }
@@ -2118,6 +2093,9 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
 
 #[cfg(test)]
 mod tests {
+    mod cyclic_identity_regression {
+        include!("../tests/wide_cyclic_identity_regression.rs");
+    }
     use super::*;
 
     fn edge_sets(tree: &WideBCTree) -> Vec<Vec<u64>> {

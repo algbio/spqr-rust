@@ -248,6 +248,11 @@ bool spqr_payload_tree_copy_node_mapping_u64(const SpqrPayloadTree64* tree,
 bool spqr_payload_tree_node_mapping_u40(const SpqrPayloadTree64* tree,
                                         SpqrPackedU40Column64* out);
 void spqr_result_free_u64(SpqrResult64* result);
+/* Consuming copy support: drop one developed-tree column after copying it.
+ * 0 types 1 parents 2 child offsets 3 children 4 skeleton offsets
+ * 5 skeleton edges 6 mapping offsets 7 mapping 8 skeleton node counts
+ * 9 edge owners 10 min real per node 11 self loops. */
+bool spqr_result_release_tree_column_u64(SpqrResult64* result, uint32_t column);
 const SpqrTree64* spqr_result_tree_u64(const SpqrResult64* result);
 const uint64_t* spqr_result_self_loops_u64(const SpqrResult64* result, uint64_t* out_len);
 
