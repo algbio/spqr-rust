@@ -234,6 +234,26 @@ pub extern "C" fn spqr_graph_new_edge_storage_u64(num_nodes: u64, num_edges: u64
 }
 
 #[no_mangle]
+pub extern "C" fn spqr_graph_new_split_edge_storage_u32(
+    num_nodes: u64,
+    num_edges: u64,
+) -> *mut Graph64 {
+    let Some(n_usize) = ffi_u64_to_usize(num_nodes) else {
+        return ptr::null_mut();
+    };
+    let Some(m_usize) = ffi_u64_to_usize(num_edges) else {
+        return ptr::null_mut();
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        crate::wide::Graph::with_split_edge_storage_u32(n_usize, m_usize)
+            .map(|inner| Box::new(Graph64 { inner }))
+    })) {
+        Ok(Some(graph)) => Box::into_raw(graph),
+        Err(_) | Ok(None) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn spqr_graph_new_packed_edge_storage_u40(
     num_nodes: u64,
     num_edges: u64,
@@ -281,6 +301,41 @@ pub unsafe extern "C" fn spqr_graph_edge_storage_mut_u64(graph: *mut Graph64) ->
     };
     graph
         .edge_storage_mut()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_graph_split_edge_storage_source_mut_u32(
+    graph: *mut Graph64,
+) -> *mut u32 {
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_edge_storage_source_mut_u32()
+        .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_graph_allocate_split_edge_storage_target_u32(
+    graph: *mut Graph64,
+) -> bool {
+    let Some(graph) = graph64_mut(graph) else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| graph.allocate_split_edge_storage_target_u32()))
+        .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_graph_split_edge_storage_target_mut_u32(
+    graph: *mut Graph64,
+) -> *mut u32 {
+    let Some(graph) = graph64_mut(graph) else {
+        return ptr::null_mut();
+    };
+    graph
+        .split_edge_storage_target_mut_u32()
         .map_or(ptr::null_mut(), |values| values.as_mut_ptr())
 }
 
@@ -555,6 +610,25 @@ pub unsafe extern "C" fn spqr_graph_packed_half_edges_u40(
         high: high.as_ptr(),
         count: low.len() as u64,
     };
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_graph_split_edges_u32(
+    graph: *const Graph64,
+    source: *mut *const u32,
+    target: *mut *const u32,
+) -> bool {
+    let (Some(graph), Some(source), Some(target)) =
+        (graph64(graph), source.as_mut(), target.as_mut())
+    else {
+        return false;
+    };
+    let Some((source_values, target_values)) = graph.split_edge_storage_u32() else {
+        return false;
+    };
+    *source = source_values.as_ptr();
+    *target = target_values.as_ptr();
     true
 }
 
@@ -1197,6 +1271,23 @@ pub unsafe extern "C" fn spqr_build_u64(graph: *const Graph64) -> *mut SpqrResul
 
 #[no_mangle]
 pub unsafe extern "C" fn spqr_build_u64_releasing(graph: *mut Graph64) -> *mut SpqrResult64 {
+    build_releasing_u64::<false>(graph, true)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_build_u64_stats_releasing(graph: *mut Graph64) -> *mut SpqrResult64 {
+    build_releasing_u64::<false>(graph, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_build_u64_stats_consuming(graph: *mut Graph64) -> *mut SpqrResult64 {
+    build_releasing_u64::<true>(graph, false)
+}
+
+unsafe fn build_releasing_u64<const RELEASE_INPUT_EDGES: bool>(
+    graph: *mut Graph64,
+    track_edge_mapping: bool,
+) -> *mut SpqrResult64 {
     let Some(graph) = graph64_mut(graph) else {
         return ptr::null_mut();
     };
@@ -1212,7 +1303,7 @@ pub unsafe extern "C" fn spqr_build_u64_releasing(graph: *mut Graph64) -> *mut S
         return ptr::null_mut();
     }
     let Ok(inner) = catch_unwind(AssertUnwindSafe(|| {
-        crate::wide::build_spqr_releasing(graph)
+        crate::wide::build_spqr_releasing::<RELEASE_INPUT_EDGES>(graph, track_edge_mapping)
     })) else {
         return ptr::null_mut();
     };
@@ -1226,6 +1317,21 @@ pub unsafe extern "C" fn spqr_build_u64_releasing(graph: *mut Graph64) -> *mut S
 #[no_mangle]
 pub unsafe extern "C" fn spqr_build_u64_payload_releasing(
     graph: *mut Graph64,
+) -> *mut SpqrPayloadResult64 {
+    build_payload_releasing_u64(graph, crate::wide::build_spqr_payload_releasing)
+}
+
+/// The graph must be biconnected, with no self loops or parallel edges.
+#[no_mangle]
+pub unsafe extern "C" fn spqr_build_u64_simple_payload_releasing(
+    graph: *mut Graph64,
+) -> *mut SpqrPayloadResult64 {
+    build_payload_releasing_u64(graph, crate::wide::build_simple_spqr_payload_releasing)
+}
+
+unsafe fn build_payload_releasing_u64(
+    graph: *mut Graph64,
+    build: fn(&mut crate::wide::Graph) -> crate::wide::SpqrPayloadResult,
 ) -> *mut SpqrPayloadResult64 {
     let Some(graph) = graph64_mut(graph) else {
         return ptr::null_mut();
@@ -1241,9 +1347,7 @@ pub unsafe extern "C" fn spqr_build_u64_payload_releasing(
     {
         return ptr::null_mut();
     }
-    let Ok(inner) = catch_unwind(AssertUnwindSafe(|| {
-        crate::wide::build_spqr_payload_releasing(graph)
-    })) else {
+    let Ok(inner) = catch_unwind(AssertUnwindSafe(|| build(graph))) else {
         return ptr::null_mut();
     };
     Box::into_raw(Box::new(SpqrPayloadResult64 { inner }))
@@ -2445,6 +2549,22 @@ pub unsafe extern "C" fn spqr_build(graph: *const Graph) -> *mut SpqrResult {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn spqr_build_releasing(graph: *mut Graph) -> *mut SpqrResult {
+    let Some(graph) = graph.as_mut() else {
+        return ptr::null_mut();
+    };
+    if graph.heads.len() != graph.num_nodes() {
+        return ptr::null_mut();
+    }
+    let observed_spqr = crate::sp_compress::ffi::observation_start();
+    let Ok(result) = catch_unwind(AssertUnwindSafe(|| crate::build_spqr_releasing(graph))) else {
+        return ptr::null_mut();
+    };
+    crate::sp_compress::ffi::observation_spqr_end(observed_spqr, true);
+    Box::into_raw(Box::new(result))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn spqr_build_no_multi_edges(graph: *const Graph) -> *mut SpqrResult {
     if graph.is_null() {
         return ptr::null_mut();
@@ -2902,6 +3022,105 @@ mod ffi64_tests {
     }
 
     #[test]
+    fn ffi_u64_releasing_build_keeps_multiedge_and_loop_endpoints() {
+        unsafe {
+            // loops and parallel edges need a work graph, and its new edge ids must not replace the input ids
+            let src = [0u64, 3, 0, 1, 2, 3, 4, 5, 0, 1, 4, 2];
+            let dst = [1u64, 3, 1, 2, 3, 4, 5, 0, 3, 4, 1, 2];
+            let graph = spqr_graph_from_arrays_u64(6, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            assert!(!graph.is_null());
+            let expected = spqr_build_u64(graph);
+            assert!(!expected.is_null());
+
+            let actual = spqr_build_u64_releasing(graph);
+            assert!(!actual.is_null());
+            assert_eq!(spqr_graph_num_nodes_u64(graph), 6);
+            assert_eq!(spqr_graph_num_edges_u64(graph), src.len() as u64);
+            let mut copied_src = [u64::MAX; 12];
+            let mut copied_dst = [u64::MAX; 12];
+            assert!(spqr_graph_copy_edges_u64(
+                graph,
+                0,
+                copied_src.as_mut_ptr(),
+                copied_dst.as_mut_ptr(),
+                src.len() as u64,
+            ));
+            assert_eq!(copied_src.map(u64::to_ne_bytes), src.map(u64::to_ne_bytes));
+            assert_eq!(copied_dst.map(u64::to_ne_bytes), dst.map(u64::to_ne_bytes));
+            assert!((*actual).inner.tree == (*expected).inner.tree);
+            assert_eq!((*actual).self_loops_u64, (*expected).self_loops_u64);
+            assert_eq!((*actual).self_loops_u64, vec![1, 11]);
+
+            spqr_result_free_u64(actual);
+            spqr_result_free_u64(expected);
+            spqr_graph_free_u64(graph);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_stats_build_preserves_tree_when_releasing_endpoints() {
+        let cases: &[(u64, &[u64], &[u64])] = &[
+            (1, &[0], &[0]),
+            (2, &[1], &[0]),
+            (2, &[1, 0, 0, 1], &[0, 0, 1, 0]),
+            (4, &[2, 1, 0, 3], &[3, 2, 1, 0]),
+            (4, &[0, 0, 0, 1, 1, 2], &[1, 2, 3, 2, 3, 3]),
+            (
+                6,
+                &[0, 3, 0, 1, 2, 3, 4, 5, 0, 1, 4, 2],
+                &[1, 3, 1, 2, 3, 4, 5, 0, 3, 4, 1, 2],
+            ),
+        ];
+        unsafe {
+            for &(nodes, src, dst) in cases {
+                let edges = src.len() as u64;
+                let original = spqr_graph_from_arrays_u64(nodes, src.as_ptr(), dst.as_ptr(), edges);
+                let for_stats = spqr_graph_from_arrays_u64(nodes, src.as_ptr(), dst.as_ptr(), edges);
+                let for_replay = spqr_graph_from_arrays_u64(nodes, src.as_ptr(), dst.as_ptr(), edges);
+                assert!(!original.is_null() && !for_stats.is_null() && !for_replay.is_null());
+                let full = spqr_build_u64_releasing(original);
+                let stats = spqr_build_u64_stats_releasing(for_stats);
+                let replay = spqr_build_u64_stats_consuming(for_replay);
+                assert!(!full.is_null() && !stats.is_null() && !replay.is_null());
+
+                let full_tree = &mut (*full).inner.tree;
+                let stats_tree = &mut (*stats).inner.tree;
+                let replay_tree = &mut (*replay).inner.tree;
+                assert_eq!(full_tree.edge_to_tree_node.len(), edges as usize);
+                full_tree.edge_to_tree_node = Vec::new();
+                assert!(stats_tree.edge_to_tree_node.is_empty());
+                assert_eq!(stats_tree.min_real_per_node.len(), stats_tree.len());
+                assert!(*full_tree == *stats_tree);
+                assert!(*stats_tree == *replay_tree);
+                assert_eq!((*full).self_loops_u64, (*stats).self_loops_u64);
+                assert_eq!((*stats).self_loops_u64, (*replay).self_loops_u64);
+
+                full_tree.normalize();
+                stats_tree.normalize();
+                replay_tree.normalize();
+                full_tree.compact();
+                stats_tree.compact();
+                replay_tree.compact();
+                assert!(*full_tree == *stats_tree);
+                assert!(*stats_tree == *replay_tree);
+
+                assert_eq!(spqr_graph_num_edges_u64(for_stats), edges);
+                assert_eq!(spqr_graph_num_edges_u64(for_replay), 0);
+                for (id, (&src, &dst)) in src.iter().zip(dst).enumerate() {
+                    assert_eq!(spqr_graph_edge_src_u64(for_stats, id as u64), src);
+                    assert_eq!(spqr_graph_edge_dst_u64(for_stats, id as u64), dst);
+                }
+                spqr_result_free_u64(full);
+                spqr_result_free_u64(stats);
+                spqr_result_free_u64(replay);
+                spqr_graph_free_u64(original);
+                spqr_graph_free_u64(for_stats);
+                spqr_graph_free_u64(for_replay);
+            }
+        }
+    }
+
+    #[test]
     fn ffi_u64_payload_outlives_graph() {
         unsafe {
             let src = [0u64, 0, 0, 1, 1, 2];
@@ -2919,6 +3138,31 @@ mod ffi64_tests {
             assert!(spqr_payload_tree_columns_u64(tree, columns.as_mut_ptr()));
             assert!(columns.assume_init().tree_nodes > 0);
             spqr_payload_result_free_u64(result);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_simple_payload_matches_generic_payload() {
+        unsafe {
+            for (nodes, src, dst) in [
+                (4, &[0u64, 0, 0, 1, 1, 2][..], &[1u64, 2, 3, 2, 3, 3][..]),
+                (5, &[0, 1, 2, 3, 4, 0][..], &[1, 2, 3, 4, 0, 2][..]),
+            ] {
+                let create = || {
+                    spqr_graph_from_arrays_u64(nodes, src.as_ptr(), dst.as_ptr(), src.len() as u64)
+                };
+                let generic_graph = create();
+                let simple_graph = create();
+                let generic = spqr_build_u64_payload_releasing(generic_graph);
+                let simple = spqr_build_u64_simple_payload_releasing(simple_graph);
+                assert!(!generic.is_null());
+                assert!(!simple.is_null());
+                let generic = Box::from_raw(generic);
+                let simple = Box::from_raw(simple);
+                assert!(generic.inner.tree.into_tree() == simple.inner.tree.into_tree());
+                spqr_graph_free_u64(generic_graph);
+                spqr_graph_free_u64(simple_graph);
+            }
         }
     }
 
@@ -2953,6 +3197,47 @@ mod ffi64_tests {
 
             spqr_result_free_u64(r);
             spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_u64_split_u32_edge_storage_keeps_edges() {
+        unsafe {
+            assert!(spqr_graph_new_split_edge_storage_u32(u32::MAX as u64 + 1, 0).is_null());
+            let src = [0u32, 0, 0, 1, 1, 2];
+            let dst = [1u32, 2, 3, 2, 3, 3];
+            let graph = spqr_graph_new_split_edge_storage_u32(4, src.len() as u64);
+            assert!(!graph.is_null());
+            assert!(spqr_graph_split_edge_storage_target_mut_u32(graph).is_null());
+            assert!(!spqr_graph_finalize_edge_storage_u64(graph));
+            let source = spqr_graph_split_edge_storage_source_mut_u32(graph);
+            assert!(!source.is_null());
+            ptr::copy_nonoverlapping(src.as_ptr(), source, src.len());
+            assert!(spqr_graph_allocate_split_edge_storage_target_u32(graph));
+            let target = spqr_graph_split_edge_storage_target_mut_u32(graph);
+            assert!(!target.is_null());
+            ptr::copy_nonoverlapping(dst.as_ptr(), target, dst.len());
+            assert!(spqr_graph_finalize_edge_storage_u64(graph));
+            assert!(spqr_graph_split_edge_storage_source_mut_u32(graph).is_null());
+            assert!(spqr_graph_split_edge_storage_target_mut_u32(graph).is_null());
+
+            let mut source_view = ptr::null();
+            let mut target_view = ptr::null();
+            assert!(spqr_graph_split_edges_u32(graph, &mut source_view, &mut target_view));
+            assert_eq!(source_view, source as *const u32);
+            assert_eq!(target_view, target as *const u32);
+            assert_eq!(spqr_graph_num_edges_u64(graph), src.len() as u64);
+            let result = spqr_build_u64_releasing(graph);
+            assert!(!result.is_null());
+            let mut copied_src = [u64::MAX; 6];
+            let mut copied_dst = [u64::MAX; 6];
+            assert!(spqr_graph_copy_edges_u64(
+                graph, 0, copied_src.as_mut_ptr(), copied_dst.as_mut_ptr(), src.len() as u64,
+            ));
+            assert_eq!(copied_src, src.map(u64::from));
+            assert_eq!(copied_dst, dst.map(u64::from));
+            spqr_result_free_u64(result);
+            spqr_graph_free_u64(graph);
         }
     }
 
@@ -3500,7 +3785,7 @@ mod ffi64_tests {
                 g64.add_edge(crate::wide::NodeId(u as u64), crate::wide::NodeId(v as u64));
             }
             let r32 = crate::build_spqr(&g32);
-            let r64 = crate::wide::build_spqr_releasing(&mut g64);
+            let r64 = crate::wide::build_spqr_releasing::<false>(&mut g64, true);
             assert_eq!(
                 r32.self_loops
                     .iter()

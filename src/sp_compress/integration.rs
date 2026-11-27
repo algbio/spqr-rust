@@ -227,6 +227,7 @@ pub(crate) fn build_core_spqr_parts_fast(
         has_self_loop |= u_remap == v_remap;
         graph.add_edge(NodeId(u_remap), NodeId(v_remap));
     }
+    drop(mapper);
     if debug {
         eprintln!(
             "[core-spqr-parts] phase=graph_build ms={:.3} nodes={} edges={} has_self_loop={}",
@@ -314,6 +315,7 @@ pub(crate) fn build_core_spqr_parts_fast32(
         has_self_loop |= source == target;
         graph.add_edge(NodeId(source), NodeId(target));
     }
+    drop(mapper);
 
     Some(Some(if core_edges_have_no_non_loop_parallel32(macro_tree) {
         build_spqr_raw_no_multi_edges(&graph)

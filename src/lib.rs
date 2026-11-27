@@ -189,17 +189,21 @@ pub struct Edge {
 
 #[derive(Clone)]
 pub struct Graph {
+    node_count: usize,
     heads: Vec<u32>,
     half_edges: Vec<HalfEdge>,
     edges: Vec<Edge>,
+    default_adjacency_order: bool,
 }
 
 impl Graph {
     pub fn with_capacity(n: usize, m: usize) -> Self {
         Graph {
+            node_count: 0,
             heads: Vec::with_capacity(n),
             half_edges: Vec::with_capacity(2 * m),
             edges: Vec::with_capacity(m),
+            default_adjacency_order: true,
         }
     }
 
@@ -233,9 +237,11 @@ impl Graph {
             heads[v as usize] = idx_vu;
         }
         Graph {
+            node_count: num_nodes,
             heads,
             half_edges,
             edges,
+            default_adjacency_order: true,
         }
     }
 
@@ -269,23 +275,27 @@ impl Graph {
             heads[v as usize] = idx_vu;
         }
         Graph {
+            node_count: num_nodes,
             heads,
             half_edges,
             edges,
+            default_adjacency_order: true,
         }
     }
     pub fn add_node(&mut self) -> NodeId {
         let id = NodeId(self.heads.len() as u32);
         self.heads.push(INVALID);
+        self.node_count = self.heads.len();
         id
     }
     pub fn add_nodes(&mut self, n: usize) -> Vec<NodeId> {
         let start = self.heads.len() as u32;
-        self.heads.resize(self.heads.len() + n, INVALID);
+        self.add_nodes_fast(n);
         (start..start + n as u32).map(NodeId).collect()
     }
     pub fn add_nodes_fast(&mut self, n: usize) {
         self.heads.resize(self.heads.len() + n, INVALID);
+        self.node_count = self.heads.len();
     }
     pub fn add_edges_flat(&mut self, pairs: &[u32]) {
         let num_edges = pairs.len() / 2;
@@ -314,11 +324,15 @@ impl Graph {
     }
     #[inline]
     pub fn num_nodes(&self) -> usize {
-        self.heads.len()
+        self.node_count
     }
     #[inline]
     pub fn num_edges(&self) -> usize {
         self.edges.len()
+    }
+    fn release_adjacency(&mut self) {
+        self.heads = Vec::new();
+        self.half_edges = Vec::new();
     }
     pub fn add_edge(&mut self, u: NodeId, v: NodeId) -> EdgeId {
         let eid = EdgeId(self.edges.len() as u32);
@@ -354,6 +368,8 @@ impl Graph {
     }
     /// reverse all adjacency lists so iteration order matches insertion order
     pub fn reverse_adj_lists(&mut self) {
+        // after a reorder, later updates may mix orders, so keep this off
+        self.default_adjacency_order = false;
         for v in 0..self.heads.len() {
             let mut prev = INVALID;
             let mut cur = self.heads[v];
@@ -641,54 +657,51 @@ struct SpqrTreeBuilder {
 }
 
 impl SpqrTreeBuilder {
-    fn new(num_edges: usize) -> Self {
+    fn new(num_edges: usize, nodes: usize, skeleton_edges: usize) -> Self {
+        let offsets = nodes.checked_add(1).expect("too many SPQR tree nodes");
+        let mut skeleton_offsets = Vec::with_capacity(offsets);
+        skeleton_offsets.push(0);
+        let mut node_mapping_offsets = Vec::with_capacity(offsets);
+        node_mapping_offsets.push(0);
         SpqrTreeBuilder {
-            node_types: Vec::new(),
-            node_parents: Vec::new(),
-            skeleton_num_nodes: Vec::new(),
-            skeleton_offsets: vec![0],
-            skeleton_edges: Vec::new(),
-            node_mapping_offsets: vec![0],
+            node_types: Vec::with_capacity(nodes),
+            node_parents: Vec::with_capacity(nodes),
+            skeleton_num_nodes: Vec::with_capacity(nodes),
+            skeleton_offsets,
+            skeleton_edges: Vec::with_capacity(skeleton_edges),
+            node_mapping_offsets,
             node_mapping: Vec::new(),
             edge_to_tree_node: vec![TreeNodeId::INVALID; num_edges],
-            min_real_per_node: Vec::new(),
+            min_real_per_node: Vec::with_capacity(nodes),
         }
     }
 
-    fn add_node(
-        &mut self,
-        node_type: SpqrNodeType,
-        num_nodes: u32,
-        edges: Vec<SkeletonEdge>,
-        node_to_original: Vec<NodeId>,
-    ) -> TreeNodeId {
+    #[inline(always)]
+    fn begin_node(&mut self, node_type: SpqrNodeType) -> TreeNodeId {
         let tid = TreeNodeId(self.node_types.len() as u32);
-
-        let mut min_real: u32 = u32::MAX;
-        for edge in &edges {
-            if edge.real_edge.is_valid() {
-                self.edge_to_tree_node[edge.real_edge.idx()] = tid;
-                if edge.real_edge.0 < min_real {
-                    min_real = edge.real_edge.0;
-                }
-            }
-        }
-        self.min_real_per_node.push(min_real);
-
         self.node_types.push(node_type);
         self.node_parents.push(TreeNodeId::INVALID);
-        self.skeleton_num_nodes.push(num_nodes);
+        self.skeleton_num_nodes.push(0);
+        self.min_real_per_node.push(u32::MAX);
+        tid
+    }
 
-        // Skeleton edges
-        self.skeleton_edges.extend(edges);
+    #[inline(always)]
+    fn push_edge(&mut self, tid: TreeNodeId, edge: SkeletonEdge) {
+        if edge.real_edge.is_valid() {
+            self.edge_to_tree_node[edge.real_edge.idx()] = tid;
+            let minimum = &mut self.min_real_per_node[tid.idx()];
+            *minimum = (*minimum).min(edge.real_edge.0);
+        }
+        self.skeleton_edges.push(edge);
+    }
+
+    #[inline(always)]
+    fn finish_node(&mut self, tid: TreeNodeId, num_nodes: u32) {
+        self.skeleton_num_nodes[tid.idx()] = num_nodes;
         self.skeleton_offsets.push(self.skeleton_edges.len() as u32);
-
-        // Node mapping
-        self.node_mapping.extend(node_to_original);
         self.node_mapping_offsets
             .push(self.node_mapping.len() as u32);
-
-        tid
     }
 
     fn skeleton_edge_mut(&mut self, tree_node: TreeNodeId, edge_idx: usize) -> &mut SkeletonEdge {
@@ -863,148 +876,6 @@ pub(crate) struct SpqrRawBuildTimings {
     pub c_tree_virtual_incidences: u64,
 }
 
-struct PretriconnChainAnalysis {
-    quotient: Graph,
-    quotient_node_inv: Vec<u32>,
-    quotient_labels: Vec<u32>,
-    chain_components: Vec<SplitComponent>,
-}
-
-fn extract_parallel_p_bonds_from_quotient(
-    quotient_pairs: &mut Vec<u32>,
-    quotient_labels: &mut Vec<u32>,
-    chain_components: &mut Vec<SplitComponent>,
-    next_virtual: &mut u32,
-) {
-    if quotient_labels.len() <= 1 || quotient_pairs.len() != quotient_labels.len().saturating_mul(2)
-    {
-        return;
-    }
-
-    let pre_p_pairs = std::mem::take(quotient_pairs);
-    let pre_p_labels = std::mem::take(quotient_labels);
-    let mut keyed_edges: Vec<(u32, u32, usize)> = Vec::with_capacity(pre_p_labels.len());
-    for i in 0..pre_p_labels.len() {
-        let u = pre_p_pairs[i * 2];
-        let v = pre_p_pairs[i * 2 + 1];
-        let (a, b) = if u <= v { (u, v) } else { (v, u) };
-        keyed_edges.push((a, b, i));
-    }
-    // i already grows, so a stable radix sort on the pair keeps the (a, b, i) order
-    stable_radix_sort_by_key(&mut keyed_edges, 8, |(a, b, _)| canonical_pair_key(a, b));
-
-    let mut consumed_qedge = vec![false; pre_p_labels.len()];
-    let mut pos = 0usize;
-    while pos < keyed_edges.len() {
-        let a = keyed_edges[pos].0;
-        let b = keyed_edges[pos].1;
-        let mut end_pos = pos + 1;
-        while end_pos < keyed_edges.len()
-            && keyed_edges[end_pos].0 == a
-            && keyed_edges[end_pos].1 == b
-        {
-            end_pos += 1;
-        }
-
-        if end_pos - pos <= 1 {
-            pos = end_pos;
-            continue;
-        }
-
-        let vid = *next_virtual;
-        *next_virtual = (*next_virtual).saturating_add(1);
-        let mut comp_edges = Vec::with_capacity(end_pos - pos + 1);
-        for item in &keyed_edges[pos..end_pos] {
-            let idx = item.2;
-            consumed_qedge[idx] = true;
-            comp_edges.push(StackEdge {
-                src: pre_p_pairs[idx * 2],
-                dst: pre_p_pairs[idx * 2 + 1],
-                eid: pre_p_labels[idx],
-            });
-        }
-        comp_edges.push(StackEdge {
-            src: a,
-            dst: b,
-            eid: vid,
-        });
-        let comp = SplitComponent {
-            edges: comp_edges,
-            pole_a: a,
-            pole_b: b,
-        };
-        chain_components.push(comp);
-        quotient_pairs.push(a);
-        quotient_pairs.push(b);
-        quotient_labels.push(vid);
-
-        pos = end_pos;
-    }
-
-    for i in 0..pre_p_labels.len() {
-        if consumed_qedge[i] {
-            continue;
-        }
-        quotient_pairs.push(pre_p_pairs[i * 2]);
-        quotient_pairs.push(pre_p_pairs[i * 2 + 1]);
-        quotient_labels.push(pre_p_labels[i]);
-    }
-}
-
-fn group_parallel_p_bonds_only_before_triconn(
-    graph: &Graph,
-    edge_labels: Option<&[u32]>,
-    next_virtual: &mut u32,
-) -> PretriconnChainAnalysis {
-    let n = graph.num_nodes();
-    let m = graph.num_edges();
-    let label_of = |eid: usize| -> u32 {
-        edge_labels
-            .and_then(|labels| labels.get(eid).copied())
-            .unwrap_or(eid as u32)
-    };
-
-    let mut quotient_pairs = Vec::with_capacity(m.saturating_mul(2));
-    let mut quotient_labels = Vec::with_capacity(m);
-    for eid in 0..m {
-        let e = graph.edge(EdgeId(eid as u32));
-        quotient_pairs.push(e.src.0);
-        quotient_pairs.push(e.dst.0);
-        quotient_labels.push(label_of(eid));
-    }
-
-    let mut chain_components = Vec::new();
-    extract_parallel_p_bonds_from_quotient(
-        &mut quotient_pairs,
-        &mut quotient_labels,
-        &mut chain_components,
-        next_virtual,
-    );
-
-    let mut node_remap = vec![u32::MAX; n];
-    let mut quotient_node_inv = Vec::new();
-    let mut dense_pairs = Vec::with_capacity(quotient_pairs.len());
-    for &v in &quotient_pairs {
-        let slot = &mut node_remap[v as usize];
-        let dense = if *slot != u32::MAX {
-            *slot
-        } else {
-            let id = quotient_node_inv.len() as u32;
-            quotient_node_inv.push(v);
-            *slot = id;
-            id
-        };
-        dense_pairs.push(dense);
-    }
-
-    PretriconnChainAnalysis {
-        quotient: Graph::from_edge_pairs(quotient_node_inv.len(), &dense_pairs),
-        quotient_node_inv,
-        quotient_labels,
-        chain_components,
-    }
-}
-
 #[derive(Clone, Copy)]
 struct SelfLoopFlags<'a> {
     flags: Option<&'a [bool]>,
@@ -1050,6 +921,15 @@ impl<'a> SelfLoopFlags<'a> {
 ///
 /// we returns here an SpqrResult whose tree is a SPQR tree and whose self_loops contains any (v,v) edges found in the input
 pub fn build_spqr(graph: &Graph) -> SpqrResult {
+    build_spqr_with_graph(SpqrGraphAccess::Borrowed(graph))
+}
+
+pub(crate) fn build_spqr_releasing(graph: &mut Graph) -> SpqrResult {
+    build_spqr_with_graph(SpqrGraphAccess::Releasing(graph))
+}
+
+fn build_spqr_with_graph(mut access: SpqrGraphAccess<'_>) -> SpqrResult {
+    let graph = access.graph();
     let m = graph.num_edges();
 
     let mut self_loops: Vec<EdgeId> = Vec::new();
@@ -1062,7 +942,15 @@ pub fn build_spqr(graph: &Graph) -> SpqrResult {
         }
     }
 
-    let mut tree = build_spqr_tree_filtered(graph, &is_self_loop);
+    let mut tree = build_spqr_tree_with_graph(
+        &mut access,
+        SelfLoopFlags::from_slice(&is_self_loop),
+        None,
+        false,
+    );
+    drop(is_self_loop);
+    // Empty graphs, bonds and simple cycles skip the DFS
+    access.release_adjacency();
     tree.canonicalize_root();
     tree.canonicalize_skeleton_node_order();
     tree.canonicalize_skeleton_edge_orientation();
@@ -1215,8 +1103,42 @@ fn build_spqr_tree_filtered(graph: &Graph, is_self_loop: &[bool]) -> SpqrTree {
     build_spqr_tree_filtered_impl(graph, SelfLoopFlags::from_slice(is_self_loop), None, false)
 }
 
+enum SpqrGraphAccess<'a> {
+    Borrowed(&'a Graph),
+    Releasing(&'a mut Graph),
+}
+
+impl SpqrGraphAccess<'_> {
+    fn graph(&self) -> &Graph {
+        match self {
+            Self::Borrowed(graph) => graph,
+            Self::Releasing(graph) => graph,
+        }
+    }
+
+    fn release_adjacency(&mut self) {
+        if let Self::Releasing(graph) = self {
+            graph.release_adjacency();
+        }
+    }
+}
+
 fn build_spqr_tree_filtered_impl(
     graph: &Graph,
+    self_loops: SelfLoopFlags<'_>,
+    timings: Option<&mut SpqrRawBuildTimings>,
+    assume_no_non_loop_multi_edges: bool,
+) -> SpqrTree {
+    build_spqr_tree_with_graph(
+        &mut SpqrGraphAccess::Borrowed(graph),
+        self_loops,
+        timings,
+        assume_no_non_loop_multi_edges,
+    )
+}
+
+fn build_spqr_tree_with_graph(
+    access: &mut SpqrGraphAccess<'_>,
     self_loops: SelfLoopFlags<'_>,
     mut timings: Option<&mut SpqrRawBuildTimings>,
     assume_no_non_loop_multi_edges: bool,
@@ -1229,6 +1151,7 @@ fn build_spqr_tree_filtered_impl(
         };
     }
 
+    let graph = access.graph();
     let t_precheck = Instant::now();
     let n = graph.num_nodes();
     let m = graph.num_edges();
@@ -1292,10 +1215,10 @@ fn build_spqr_tree_filtered_impl(
     add_timing!(t_precheck_us, t_precheck);
 
     let mut next_virtual = m as u32;
-    let mut multi_comps;
+    let multi_comps;
     let mut owned_wg: Option<Graph> = None;
     let mut weid_to_label: Vec<u32> = Vec::new();
-    let mut relabel_edges;
+    let relabel_edges;
 
     if assume_no_non_loop_multi_edges && m_real == m {
         multi_comps = Vec::new();
@@ -1313,92 +1236,42 @@ fn build_spqr_tree_filtered_impl(
         }
         add_timing!(t_split_multi_edges_us, t_split);
 
-        let t_work_graph = Instant::now();
-        let real_count = (0..m)
-            .filter(|&i| !consumed[i] && !self_loops.is_loop(i))
-            .count();
-        let total = real_count + synthetic.len();
-        let mut work = Graph::with_capacity(n, total);
-        work.add_nodes(n);
-        weid_to_label = Vec::with_capacity(total);
-        for i in 0..m {
-            if !consumed[i] && !self_loops.is_loop(i) {
-                let e = graph.edge(EdgeId(i as u32));
-                work.add_edge(e.src, e.dst);
-                weid_to_label.push(i as u32);
-            }
-        }
-        for &(a, b, vid) in &synthetic {
-            work.add_edge(NodeId(a), NodeId(b));
-            weid_to_label.push(vid);
-        }
-        add_timing!(t_work_graph_us, t_work_graph);
-        owned_wg = Some(work);
-        relabel_edges = true;
-    }
-
-    let mut pretriconn_chain_comps: Vec<SplitComponent> = Vec::new();
-    let mut pretriconn_quotient_node_inv: Option<Vec<u32>> = None;
-    if !assume_no_non_loop_multi_edges {
-        let base_wg = owned_wg.as_ref().unwrap_or(graph);
-        let labels = if relabel_edges {
-            Some(weid_to_label.as_slice())
+        // If no node pair has two edges, and there are no loops or added edges, use the input graph as is
+        if m_real == m && synthetic.is_empty() && graph.default_adjacency_order {
+            relabel_edges = false;
         } else {
-            None
-        };
-        let mut analysis_next_virtual = next_virtual;
-        let analysis =
-            group_parallel_p_bonds_only_before_triconn(base_wg, labels, &mut analysis_next_virtual);
-        if !analysis.chain_components.is_empty() {
-            owned_wg = Some(analysis.quotient);
-            pretriconn_quotient_node_inv = Some(analysis.quotient_node_inv);
-            weid_to_label = analysis.quotient_labels;
-            relabel_edges = true;
-            next_virtual = analysis_next_virtual;
-            pretriconn_chain_comps = analysis.chain_components;
-        }
-    }
-
-    let wg = owned_wg.as_ref().unwrap_or(graph);
-    let wg_m = wg.num_edges();
-    let ref_weid = {
-        let mut found = EdgeId::INVALID;
-        for i in 0..wg_m {
-            let e = wg.edge(EdgeId(i as u32));
-            if e.src != e.dst {
-                found = EdgeId(i as u32);
-                break;
-            }
-        }
-        found
-    };
-    let used_triconn = n >= 3 && wg_m >= 3 && ref_weid.is_valid();
-
-    let empty_consumed: Vec<bool> = Vec::new();
-    let t_triconn = Instant::now();
-    let mut wcomps = if used_triconn {
-        triconn_decompose(wg, ref_weid, &mut next_virtual, &empty_consumed)
-    } else {
-        let edges: Vec<StackEdge> = (0..wg_m)
-            .map(|i| {
-                let e = wg.edge(EdgeId(i as u32));
-                StackEdge {
-                    src: e.src.0,
-                    dst: e.dst.0,
-                    eid: i as u32,
+            let t_work_graph = Instant::now();
+            let real_count = (0..m)
+                .filter(|&i| !consumed[i] && !self_loops.is_loop(i))
+                .count();
+            let total = real_count + synthetic.len();
+            let mut work = Graph::with_capacity(n, total);
+            work.add_nodes_fast(n);
+            weid_to_label = Vec::with_capacity(total);
+            for i in 0..m {
+                if !consumed[i] && !self_loops.is_loop(i) {
+                    let e = graph.edge(EdgeId(i as u32));
+                    work.add_edge(e.src, e.dst);
+                    weid_to_label.push(i as u32);
                 }
-            })
-            .collect();
-        if edges.is_empty() {
-            Vec::new()
-        } else {
-            let (pa, pb) = (edges[0].src, edges[0].dst);
-            vec![SplitComponent {
-                edges,
-                pole_a: pa,
-                pole_b: pb,
-            }]
+            }
+            for &(a, b, vid) in &synthetic {
+                work.add_edge(NodeId(a), NodeId(b));
+                weid_to_label.push(vid);
+            }
+            add_timing!(t_work_graph_us, t_work_graph);
+            owned_wg = Some(work);
+            relabel_edges = true;
         }
+    }
+
+    let t_triconn = Instant::now();
+    let mut wcomps = if let Some(mut work) = owned_wg {
+        // after the rebuild only the input endpoints are still used
+        access.release_adjacency();
+        decompose_work_graph(&mut SpqrGraphAccess::Releasing(&mut work), &mut next_virtual)
+    } else {
+        decompose_work_graph(access, &mut next_virtual)
     };
     if let Some(t) = timings.as_mut() {
         t.c_triconn_components = wcomps.len() as u64;
@@ -1417,30 +1290,10 @@ fn build_spqr_tree_filtered_impl(
             }
         }
     }
-    if let Some(node_inv) = pretriconn_quotient_node_inv.as_ref() {
-        for comp in &mut wcomps {
-            if (comp.pole_a as usize) < node_inv.len() {
-                comp.pole_a = node_inv[comp.pole_a as usize];
-            }
-            if (comp.pole_b as usize) < node_inv.len() {
-                comp.pole_b = node_inv[comp.pole_b as usize];
-            }
-            for se in &mut comp.edges {
-                if (se.src as usize) < node_inv.len() {
-                    se.src = node_inv[se.src as usize];
-                }
-                if (se.dst as usize) < node_inv.len() {
-                    se.dst = node_inv[se.dst as usize];
-                }
-            }
-        }
-    }
     add_timing!(t_relabel_us, t_relabel);
+    drop(weid_to_label);
 
     let t_combine = Instant::now();
-    if !pretriconn_chain_comps.is_empty() {
-        multi_comps.extend(pretriconn_chain_comps);
-    }
     let mut all = combine_components(multi_comps, wcomps, &mut next_virtual);
     if let Some(t) = timings.as_mut() {
         t.c_combined_components = all.len() as u64;
@@ -1469,7 +1322,7 @@ fn build_spqr_tree_filtered_impl(
     add_timing!(t_merge_us, t_merge);
 
     let t_assemble = Instant::now();
-    let tree = assemble_spqr_tree(graph, &all, &component_types, next_virtual);
+    let tree = assemble_spqr_tree(access.graph(), all, component_types, next_virtual);
     if let Some(t) = timings.as_mut() {
         t.c_tree_nodes = tree.len() as u64;
         t.c_tree_edges = tree.children.len() as u64;
@@ -1482,6 +1335,51 @@ fn build_spqr_tree_filtered_impl(
     }
     add_timing!(t_assemble_us, t_assemble);
     tree
+}
+
+fn decompose_work_graph(
+    access: &mut SpqrGraphAccess<'_>,
+    next_virtual: &mut u32,
+) -> Vec<SplitComponent> {
+    let wg = access.graph();
+    let wg_m = wg.num_edges();
+    let ref_weid = {
+        let mut found = EdgeId::INVALID;
+        for i in 0..wg_m {
+            let e = wg.edge(EdgeId(i as u32));
+            if e.src != e.dst {
+                found = EdgeId(i as u32);
+                break;
+            }
+        }
+        found
+    };
+    let used_triconn = wg.num_nodes() >= 3 && wg_m >= 3 && ref_weid.is_valid();
+
+    if used_triconn {
+        triconn_decompose(access, ref_weid, next_virtual, &[])
+    } else {
+        let edges: Vec<StackEdge> = (0..wg_m)
+            .map(|i| {
+                let e = wg.edge(EdgeId(i as u32));
+                StackEdge {
+                    src: e.src.0,
+                    dst: e.dst.0,
+                    eid: i as u32,
+                }
+            })
+            .collect();
+        if edges.is_empty() {
+            Vec::new()
+        } else {
+            let (pa, pb) = (edges[0].src, edges[0].dst);
+            vec![SplitComponent {
+                edges,
+                pole_a: pa,
+                pole_b: pb,
+            }]
+        }
+    }
 }
 
 fn build_parallel_case(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> SpqrTree {
@@ -1721,38 +1619,18 @@ fn split_multi_edges(
 }
 
 fn triconn_decompose(
-    graph: &Graph,
+    access: &mut SpqrGraphAccess<'_>,
     reference_eid: EdgeId,
     next_virtual: &mut u32,
     consumed: &[bool],
 ) -> Vec<SplitComponent> {
+    let graph = access.graph();
     let n = graph.num_nodes();
     let m = graph.num_edges();
     assert!(reference_eid.is_valid() && reference_eid.idx() < m);
 
-    let mut me_src: Vec<u32> = Vec::with_capacity(m * 2);
-    let mut me_dst: Vec<u32> = Vec::with_capacity(m * 2);
-    let mut me_orig: Vec<u32> = Vec::with_capacity(m * 2);
-    let mut me_etype: Vec<u8> = Vec::with_capacity(m * 2);
-    let mut me_start: Vec<bool> = Vec::with_capacity(m * 2);
-    let mut me_adj_v: Vec<u32> = Vec::with_capacity(m * 2);
     let mut me_adj_p: Vec<u32> = Vec::with_capacity(m * 2);
     let mut me_hi_slot: Vec<u32> = Vec::with_capacity(m * 2);
-
-    macro_rules! new_edge {
-        ($src:expr, $dst:expr, $orig:expr, $et:expr) => {{
-            let i = me_src.len() as u32;
-            me_src.push($src);
-            me_dst.push($dst);
-            me_orig.push($orig);
-            me_etype.push($et);
-            me_start.push(false);
-            me_adj_v.push(INVALID);
-            me_adj_p.push(INVALID);
-            me_hi_slot.push(INVALID);
-            i
-        }};
-    }
 
     let mut al_edge: Vec<u32> = Vec::with_capacity(m);
     let mut al_next: Vec<u32> = Vec::with_capacity(m);
@@ -1790,7 +1668,9 @@ fn triconn_decompose(
     }
 
     let mut number = vec![0i32; n];
-    let mut etype_orig = vec![0u8; m];
+    // These arrays are reused after the two DFS passes, so reserve once and never copy
+    let mut etype_orig = Vec::with_capacity(m * 2);
+    etype_orig.resize(m, 0u8);
     {
         let mut nc = 0i32;
         let mut seen = vec![false; m];
@@ -1874,28 +1754,28 @@ fn triconn_decompose(
         assert!(nc as usize == n, "not connected: {} / {}", nc, n);
     }
 
-    let mut esrc = vec![0u32; m];
-    let mut edst = vec![0u32; m];
+    let mut esrc = Vec::with_capacity(m * 2);
+    let mut edst = Vec::with_capacity(m * 2);
     for i in 0..m {
         let e = graph.edge(EdgeId(i as u32));
         let (s, t) = (e.src.0, e.dst.0);
         let up = number[t as usize] > number[s as usize];
         if (up && etype_orig[i] == 2) || (!up && etype_orig[i] == 1) {
-            esrc[i] = t;
-            edst[i] = s;
+            esrc.push(t);
+            edst.push(s);
         } else {
-            esrc[i] = s;
-            edst[i] = t;
+            esrc.push(s);
+            edst.push(t);
         }
     }
+    // from here on only the oriented endpoint and DFS columns are used
+    access.release_adjacency();
 
     let maxb = 3 * n as i32 + 2;
 
-    // Build oadj in CSR format without Vec<Vec>
-    // Pass 1: Count edges per phi bucket and per source node
-    let mut phi_count: Vec<u32> = vec![0; (maxb + 2) as usize];
-    let mut oadj_count: Vec<u32> = vec![0; n];
-    let mut edge_phi: Vec<i32> = vec![0; m];
+    let mut phi_cursor = vec![0u32; maxb as usize + 1];
+    let mut oadj_offsets = vec![0u32; n + 1];
+    let mut edge_phi = vec![0i32; m];
 
     for i in 0..m {
         if etype_orig[i] == 0 || etype_orig[i] == 3 {
@@ -1912,63 +1792,51 @@ fn triconn_decompose(
         };
         if phi >= 1 && phi <= maxb {
             edge_phi[i] = phi;
-            phi_count[phi as usize] += 1;
-            oadj_count[esrc[i] as usize] += 1;
+            phi_cursor[phi as usize] += 1;
+            oadj_offsets[esrc[i] as usize + 1] += 1;
         }
     }
 
-    // Build phi bucket offsets
-    let mut phi_offsets: Vec<u32> = vec![0; (maxb + 2) as usize];
-    for i in 1..=(maxb as usize + 1) {
-        phi_offsets[i] = phi_offsets[i - 1] + phi_count[i - 1];
+    let mut total_edges = 0u32;
+    for cursor in &mut phi_cursor {
+        let count = *cursor;
+        *cursor = total_edges;
+        total_edges += count;
     }
-    let total_edges = phi_offsets[maxb as usize + 1] as usize;
-
-    // Build oadj offsets
-    let mut oadj_offsets: Vec<u32> = vec![0; n + 1];
-    for i in 0..n {
-        oadj_offsets[i + 1] = oadj_offsets[i] + oadj_count[i];
+    for v in 0..n {
+        oadj_offsets[v + 1] += oadj_offsets[v];
     }
 
-    // Pass 2: Place edges into phi buckets
-    me_adj_p.resize(total_edges, 0);
-    let mut phi_write: Vec<u32> = phi_offsets[..=(maxb as usize)].to_vec();
-    for i in 0..m {
-        let phi = edge_phi[i];
-        if phi >= 1 && phi <= maxb {
-            let pos = phi_write[phi as usize] as usize;
-            me_adj_p[pos] = i as u32;
-            phi_write[phi as usize] += 1;
+    me_adj_p.resize(total_edges as usize, 0);
+    for (i, &phi) in edge_phi.iter().enumerate() {
+        if phi != 0 {
+            let position = &mut phi_cursor[phi as usize];
+            me_adj_p[*position as usize] = i as u32;
+            *position += 1;
         }
     }
-    drop(phi_write);
-    drop(phi_count);
+    drop(phi_cursor);
     drop(edge_phi);
 
-    // Pass 3: Build oadj_flat from sorted buckets
-    me_hi_slot.resize(total_edges, 0);
-    let mut oadj_write: Vec<u32> = oadj_offsets[..n].to_vec();
-    for phi in 1..=(maxb as usize) {
-        let start = phi_offsets[phi] as usize;
-        let end = phi_offsets[phi + 1] as usize;
-        for idx in start..end {
-            let ei = me_adj_p[idx];
-            let src = esrc[ei as usize] as usize;
-            let pos = oadj_write[src] as usize;
-            me_hi_slot[pos] = ei;
-            oadj_write[src] += 1;
-        }
+    // Fill from the end while walking edges backward, which keeps the same stable order.
+    // The offsets act as cursors
+    me_hi_slot.resize(total_edges as usize, 0);
+    for &edge in me_adj_p.iter().rev() {
+        let source = esrc[edge as usize] as usize;
+        let position = &mut oadj_offsets[source + 1];
+        *position -= 1;
+        me_hi_slot[*position as usize] = edge;
     }
-    drop(phi_offsets);
-    drop(oadj_write);
+    oadj_offsets.copy_within(1.., 0);
+    oadj_offsets[n] = total_edges;
 
     std::mem::swap(&mut me_hi_slot, &mut al_prev);
     me_adj_p.clear();
     me_hi_slot.clear();
 
-    let mut startf = vec![false; m];
-    let mut hp_init: Vec<(u32, i32, u32)> =
-        Vec::with_capacity(m.saturating_sub(n.saturating_sub(1)));
+    let mut startf = Vec::with_capacity(m * 2);
+    startf.resize(m, false);
+    me_hi_slot.resize(m, INVALID);
     {
         let mut nc = n as i32;
         let mut np = true;
@@ -2011,7 +1879,21 @@ fn triconn_decompose(
                     pend: false,
                 });
             } else {
-                hp_init.push((w, newnum[fr.v as usize], ei as u32));
+                // Append in DFS order so the heap entries and edge slot ids line up
+                let heap_node = w as usize;
+                let slot = hp_arena.len() as u32;
+                hp_arena.push(HpEntry {
+                    val: newnum[fr.v as usize],
+                    next: INVALID,
+                    deleted: false,
+                });
+                if hp_tail[heap_node] != INVALID {
+                    hp_arena[hp_tail[heap_node] as usize].next = slot;
+                } else {
+                    hp_head[heap_node] = slot;
+                }
+                hp_tail[heap_node] = slot;
+                me_hi_slot[ei] = slot;
                 np = true;
             }
         }
@@ -2029,9 +1911,29 @@ fn triconn_decompose(
         nodeat[newnum[v] as usize] = v as u32;
     }
 
-    for i in 0..m {
-        let idx = new_edge!(esrc[i], edst[i], i as u32, etype_orig[i]);
-        me_start[idx as usize] = startf[i];
+    let mut me_src = esrc;
+    let mut me_dst = edst;
+    let mut me_etype = etype_orig;
+    let mut me_start = startf;
+    let mut me_orig = Vec::with_capacity(m * 2);
+    me_orig.extend((0..m).map(|edge| edge as u32));
+    let mut me_adj_v = Vec::with_capacity(m * 2);
+    me_adj_v.resize(m, INVALID);
+    me_adj_p.resize(m, INVALID);
+
+    macro_rules! new_edge {
+        ($src:expr, $dst:expr, $orig:expr, $et:expr) => {{
+            let i = me_src.len() as u32;
+            me_src.push($src);
+            me_dst.push($dst);
+            me_orig.push($orig);
+            me_etype.push($et);
+            me_start.push(false);
+            me_adj_v.push(INVALID);
+            me_adj_p.push(INVALID);
+            me_hi_slot.push(INVALID);
+            i
+        }};
     }
     for v in 0..n {
         for idx in oadj_offsets[v] as usize..oadj_offsets[v + 1] as usize {
@@ -2051,22 +1953,7 @@ fn triconn_decompose(
             me_adj_p[ei as usize] = slot;
         }
     }
-    for &(v, val, eidx) in &hp_init {
-        let v = v as usize;
-        let slot = hp_arena.len() as u32;
-        hp_arena.push(HpEntry {
-            val,
-            next: INVALID,
-            deleted: false,
-        });
-        if hp_tail[v] != INVALID {
-            hp_arena[hp_tail[v] as usize].next = slot;
-        } else {
-            hp_head[v] = slot;
-        }
-        hp_tail[v] = slot;
-        me_hi_slot[eidx as usize] = slot;
-    }
+    drop(oadj_offsets);
 
     macro_rules! high {
         ($v:expr) => {{
@@ -3076,107 +2963,126 @@ fn merge_same_type_components(comps: &mut Vec<SplitComponent>, m: usize) -> Vec<
     new_types
 }
 
+#[inline(always)]
+fn local_node(
+    node: u32,
+    seen: &mut [u32],
+    local: &mut [u32],
+    stamp: u32,
+    mapping: &mut Vec<NodeId>,
+    node_count: &mut u32,
+) -> u32 {
+    let index = node as usize;
+    if index < seen.len() && seen[index] == stamp {
+        return local[index];
+    }
+    let result = *node_count;
+    *node_count += 1;
+    if index < seen.len() {
+        seen[index] = stamp;
+        local[index] = result;
+    }
+    mapping.push(NodeId(node));
+    result
+}
+
 fn assemble_spqr_tree(
     graph: &Graph,
-    components: &[SplitComponent],
-    component_types: &[SpqrNodeType],
+    components: Vec<SplitComponent>,
+    component_types: Vec<SpqrNodeType>,
     next_virtual: u32,
 ) -> SpqrTree {
     let m = graph.num_edges();
     let base = m as u32;
 
-    let mut builder = SpqrTreeBuilder::new(m);
+    let skeleton_edges = components
+        .iter()
+        .try_fold(0usize, |total, component| {
+            total.checked_add(component.edges.len())
+        })
+        .expect("too many SPQR skeleton edges");
+    let mut builder = SpqrTreeBuilder::new(m, components.len(), skeleton_edges);
     assert_eq!(components.len(), component_types.len());
     let mut dense_seen = vec![0u32; graph.num_nodes()];
     let mut dense_local = vec![0u32; graph.num_nodes()];
     let mut dense_stamp = 1u32;
 
-    for (comp, &nt) in components.iter().zip(component_types.iter()) {
-        let mut n2o: Vec<NodeId> = Vec::new();
-        let local_of = |v: u32,
-                        seen: &mut [u32],
-                        local: &mut [u32],
-                        stamp: u32,
-                        n2o: &mut Vec<NodeId>|
-         -> u32 {
-            let vi = v as usize;
-            if vi < seen.len() && seen[vi] == stamp {
-                local[vi]
-            } else {
-                let id = n2o.len() as u32;
-                if vi < seen.len() {
-                    seen[vi] = stamp;
-                    local[vi] = id;
-                }
-                n2o.push(NodeId(v));
-                id
-            }
-        };
-        local_of(
+    for (comp, nt) in components.into_iter().zip(component_types) {
+        let mut component_nodes = 0;
+        local_node(
             comp.pole_a,
             &mut dense_seen,
             &mut dense_local,
             dense_stamp,
-            &mut n2o,
+            &mut builder.node_mapping,
+            &mut component_nodes,
         );
-        local_of(
+        local_node(
             comp.pole_b,
             &mut dense_seen,
             &mut dense_local,
             dense_stamp,
-            &mut n2o,
+            &mut builder.node_mapping,
+            &mut component_nodes,
         );
-        let mut se = Vec::with_capacity(comp.edges.len());
-        for edge in &comp.edges {
-            let ls_val = local_of(
+        let tid = builder.begin_node(nt);
+        let edge_start = builder.skeleton_edges.len();
+        for edge in comp.edges {
+            let ls_val = local_node(
                 edge.src,
                 &mut dense_seen,
                 &mut dense_local,
                 dense_stamp,
-                &mut n2o,
+                &mut builder.node_mapping,
+                &mut component_nodes,
             );
-            let ld_val = local_of(
+            let ld_val = local_node(
                 edge.dst,
                 &mut dense_seen,
                 &mut dense_local,
                 dense_stamp,
-                &mut n2o,
+                &mut builder.node_mapping,
+                &mut component_nodes,
             );
             let ls = NodeId(ls_val);
             let ld = NodeId(ld_val);
             let is_real = (edge.eid as usize) < m;
-            se.push(SkeletonEdge {
-                src: ls,
-                dst: ld,
-                real_edge: if is_real {
-                    EdgeId(edge.eid)
-                } else {
-                    EdgeId::INVALID
+            builder.push_edge(
+                tid,
+                SkeletonEdge {
+                    src: ls,
+                    dst: ld,
+                    real_edge: if is_real {
+                        EdgeId(edge.eid)
+                    } else {
+                        EdgeId::INVALID
+                    },
+                    virtual_id: if is_real { INVALID } else { edge.eid },
+                    twin_tree_node: TreeNodeId::INVALID,
+                    twin_edge_idx: INVALID,
                 },
-                virtual_id: if is_real { INVALID } else { edge.eid },
-                twin_tree_node: TreeNodeId::INVALID,
-                twin_edge_idx: INVALID,
-            });
+            );
         }
-        let num_nodes = n2o.len() as u32;
-        for (i, e) in se.iter().enumerate() {
+        for (i, e) in builder.skeleton_edges[edge_start..].iter().enumerate() {
             assert!(
-                e.src.0 < num_nodes && e.dst.0 < num_nodes,
+                e.src.0 < component_nodes && e.dst.0 < component_nodes,
                 "Edge {} has invalid indices: src={}, dst={}, num_nodes={}, tree_node_idx={}",
                 i,
                 e.src.0,
                 e.dst.0,
-                num_nodes,
-                builder.num_nodes()
+                component_nodes,
+                tid.idx()
             );
         }
-        builder.add_node(nt, num_nodes, se, n2o);
+        builder.finish_node(tid, component_nodes);
         dense_stamp = dense_stamp.wrapping_add(1);
         if dense_stamp == 0 {
             dense_seen.fill(0);
             dense_stamp = 1;
         }
     }
+    drop(dense_seen);
+    drop(dense_local);
 
     let num_nodes = builder.num_nodes();
     if num_nodes == 0 {
@@ -3214,6 +3120,7 @@ fn assemble_spqr_tree(
             edge.twin_edge_idx = INVALID;
         }
     }
+    drop(first);
 
     // Build tree adjacency in CSR format
     let mut tree_adj_count: Vec<u32> = vec![0; num_nodes];
@@ -3316,6 +3223,49 @@ fn mix64(state: u64, x: u64) -> u64 {
     h
 }
 
+/// Swaps CSR ranges 0 and `root`, keeping the order inside each range.
+/// Only the prefix up to `root` moves, using a small scratch buffer.
+fn swap_csr_first_with<T, O>(values: &mut [T], offsets: &mut [O], root: usize)
+where
+    O: Copy
+        + Ord
+        + TryInto<usize>
+        + std::ops::Sub<Output = O>
+        + std::ops::AddAssign
+        + std::ops::SubAssign,
+{
+    let first_len = offsets[1];
+    let root_len = offsets[root + 1] - offsets[root];
+    let index = |offset: O| {
+        offset
+            .try_into()
+            .ok()
+            .expect("CSR offset exceeds address space")
+    };
+    let first_end = index(first_len);
+    let root_start = index(offsets[root]);
+    let root_end = index(offsets[root + 1]);
+    let common = first_end.min(root_end - root_start);
+
+    let (before_root, root_and_after) = values.split_at_mut(root_start);
+    before_root[..common].swap_with_slice(&mut root_and_after[..common]);
+
+    // To turn A M B -> B M A, swap the equal parts first, then move the rest across M
+    if first_len < root_len {
+        let shift = root_len - first_len;
+        values[common..root_end].rotate_right(index(shift));
+        for offset in &mut offsets[1..=root] {
+            *offset += shift;
+        }
+    } else if first_len > root_len {
+        let shift = first_len - root_len;
+        values[common..root_end].rotate_left(index(shift));
+        for offset in &mut offsets[1..=root] {
+            *offset -= shift;
+        }
+    }
+}
+
 impl SpqrTree {
     pub fn canonicalize_skeleton_node_order(&mut self) {
         let n = self.len();
@@ -3375,50 +3325,9 @@ impl SpqrTree {
             self.min_real_per_node.swap(0, r);
         }
 
-        let mut new_nm_offsets = vec![0u32; n + 1];
-        let mut new_nm: Vec<NodeId> = Vec::with_capacity(self.node_mapping.len());
-        let perm = |i: usize| -> usize {
-            if i == 0 {
-                r
-            } else if i == r {
-                0
-            } else {
-                i
-            }
-        };
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.node_mapping_offsets[src_i] as usize;
-            let e = self.node_mapping_offsets[src_i + 1] as usize;
-            new_nm.extend_from_slice(&self.node_mapping[s..e]);
-            new_nm_offsets[i + 1] = new_nm.len() as u32;
-        }
-        self.node_mapping_offsets = new_nm_offsets;
-        self.node_mapping = new_nm;
-
-        let mut new_sk_offsets = vec![0u32; n + 1];
-        let mut new_sk: Vec<SkeletonEdge> = Vec::with_capacity(self.skeleton_edges.len());
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.skeleton_offsets[src_i] as usize;
-            let e = self.skeleton_offsets[src_i + 1] as usize;
-            new_sk.extend_from_slice(&self.skeleton_edges[s..e]);
-            new_sk_offsets[i + 1] = new_sk.len() as u32;
-        }
-        self.skeleton_offsets = new_sk_offsets;
-        self.skeleton_edges = new_sk;
-
-        let mut new_ch_offsets = vec![0u32; n + 1];
-        let mut new_ch: Vec<TreeNodeId> = Vec::with_capacity(self.children.len());
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.children_offsets[src_i] as usize;
-            let e = self.children_offsets[src_i + 1] as usize;
-            new_ch.extend_from_slice(&self.children[s..e]);
-            new_ch_offsets[i + 1] = new_ch.len() as u32;
-        }
-        self.children_offsets = new_ch_offsets;
-        self.children = new_ch;
+        swap_csr_first_with(&mut self.node_mapping, &mut self.node_mapping_offsets, r);
+        swap_csr_first_with(&mut self.skeleton_edges, &mut self.skeleton_offsets, r);
+        swap_csr_first_with(&mut self.children, &mut self.children_offsets, r);
 
         self.node_parents.swap(0, r);
         for p in &mut self.node_parents {
@@ -4217,6 +4126,277 @@ impl fmt::Display for SpqrTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_swap_csr_first_with_matches_materialized_ranges() {
+        let sizes = [0, 1, 2, 7, 31, 256, 257, 4096];
+        for first in sizes {
+            for middle in sizes {
+                for root in sizes {
+                    let offsets = [
+                        0,
+                        first,
+                        first + middle / 2,
+                        first + middle,
+                        first + middle + root,
+                        first + middle + root + 17,
+                    ];
+                    let original: Vec<usize> = (0..offsets[5]).collect();
+                    let mut expected = Vec::new();
+                    let mut expected_offsets = vec![0];
+                    for node in [3, 1, 2, 0, 4] {
+                        expected.extend_from_slice(&original[offsets[node]..offsets[node + 1]]);
+                        expected_offsets.push(expected.len() as u64);
+                    }
+                    for wide in [false, true] {
+                        let mut values = original.clone();
+                        let actual_offsets = if wide {
+                            let mut actual = offsets.map(|offset| offset as u64);
+                            swap_csr_first_with(&mut values, &mut actual, 3);
+                            actual.to_vec()
+                        } else {
+                            let mut actual = offsets.map(|offset| offset as u32);
+                            swap_csr_first_with(&mut values, &mut actual, 3);
+                            actual.map(u64::from).to_vec()
+                        };
+                        assert_eq!(
+                            values, expected,
+                            "first={first} middle={middle} root={root}"
+                        );
+                        assert_eq!(actual_offsets, expected_offsets);
+                    }
+                }
+            }
+        }
+    }
+
+    macro_rules! root_move_permutation_test {
+        ($name:ident, $api:path, $word:ty) => {
+            #[test]
+            fn $name() {
+                use tree_api::{EdgeId, NodeId, SkeletonEdge, SpqrNodeType, SpqrTree, TreeNodeId};
+                use $api as tree_api;
+
+                let shapes: &[&[usize]] = &[
+                    &[],
+                    &[0],
+                    &[0, 0, 0, 0, 0],
+                    &[3, 3, 3, 3, 3],
+                    &[2, 7, 0, 31, 1],
+                    &[4096, 7, 4096, 2, 257],
+                    &[257, 33, 0, 1023, 4],
+                ];
+                for lengths in shapes {
+                    let n = lengths.len();
+                    for root in 0..n.max(1) {
+                        for cache_len in [0, n, n.saturating_sub(1)] {
+                            let offsets = |shift: usize| {
+                                let mut result = vec![0 as $word];
+                                for i in 0..n {
+                                    result.push(result[i] + lengths[(i + shift) % n] as $word);
+                                }
+                                result
+                            };
+                            let id = |i: usize| {
+                                if i % (n + 1) == n {
+                                    TreeNodeId::INVALID
+                                } else {
+                                    TreeNodeId((i % (n + 1)) as $word)
+                                }
+                            };
+                            let high = <$word>::MAX / 2;
+                            let nm_offsets = offsets(0);
+                            let sk_offsets = offsets(1);
+                            let ch_offsets = offsets(2);
+                            let mut tree = SpqrTree {
+                                root: if n == 0 {
+                                    TreeNodeId::INVALID
+                                } else {
+                                    TreeNodeId(root as $word)
+                                },
+                                node_types: (0..n)
+                                    .map(|i| {
+                                        [SpqrNodeType::S, SpqrNodeType::P, SpqrNodeType::R][i % 3]
+                                    })
+                                    .collect(),
+                                node_parents: (0..n)
+                                    .map(|i| {
+                                        if i == root {
+                                            TreeNodeId::INVALID
+                                        } else {
+                                            id(i + 1)
+                                        }
+                                    })
+                                    .collect(),
+                                children: (0..ch_offsets[n] as usize).map(id).collect(),
+                                children_offsets: ch_offsets,
+                                skeleton_edges: (0..sk_offsets[n] as usize)
+                                    .map(|i| SkeletonEdge {
+                                        src: NodeId(high + i as $word),
+                                        dst: NodeId(high - i as $word),
+                                        real_edge: if i % 2 == 0 {
+                                            EdgeId(high + i as $word)
+                                        } else {
+                                            EdgeId::INVALID
+                                        },
+                                        virtual_id: high + i as $word,
+                                        twin_tree_node: id(i),
+                                        twin_edge_idx: high - i as $word,
+                                    })
+                                    .collect(),
+                                skeleton_offsets: sk_offsets,
+                                node_mapping: (0..nm_offsets[n] as usize)
+                                    .map(|i| NodeId(high + i as $word))
+                                    .collect(),
+                                node_mapping_offsets: nm_offsets,
+                                skeleton_num_nodes: lengths
+                                    .iter()
+                                    .map(|&len| len as $word)
+                                    .collect(),
+                                edge_to_tree_node: (0..=n).map(id).collect(),
+                                min_real_per_node: (0..cache_len)
+                                    .map(|i| high + i as $word)
+                                    .collect(),
+                            };
+                            let before = tree.clone();
+                            let storage = |tree: &SpqrTree| {
+                                [
+                                    (
+                                        tree.node_mapping.as_ptr() as usize,
+                                        tree.node_mapping.capacity(),
+                                    ),
+                                    (
+                                        tree.node_mapping_offsets.as_ptr() as usize,
+                                        tree.node_mapping_offsets.capacity(),
+                                    ),
+                                    (
+                                        tree.skeleton_edges.as_ptr() as usize,
+                                        tree.skeleton_edges.capacity(),
+                                    ),
+                                    (
+                                        tree.skeleton_offsets.as_ptr() as usize,
+                                        tree.skeleton_offsets.capacity(),
+                                    ),
+                                    (tree.children.as_ptr() as usize, tree.children.capacity()),
+                                    (
+                                        tree.children_offsets.as_ptr() as usize,
+                                        tree.children_offsets.capacity(),
+                                    ),
+                                ]
+                            };
+                            let allocation = storage(&tree);
+                            tree.move_root_to_zero();
+                            assert_eq!(storage(&tree), allocation);
+                            let perm = |i| {
+                                if i == 0 {
+                                    root
+                                } else if i == root {
+                                    0
+                                } else {
+                                    i
+                                }
+                            };
+                            let remap = |id: TreeNodeId| {
+                                if !id.is_valid() {
+                                    id
+                                } else {
+                                    TreeNodeId(perm(id.idx()) as $word)
+                                }
+                            };
+                            assert_eq!(tree.root, if n == 0 { before.root } else { TreeNodeId(0) });
+                            for i in 0..n {
+                                let source = perm(i);
+                                assert_eq!(tree.node_types[i], before.node_types[source]);
+                                assert_eq!(
+                                    tree.skeleton_num_nodes[i],
+                                    before.skeleton_num_nodes[source]
+                                );
+                                assert_eq!(
+                                    tree.node_parents[i],
+                                    remap(before.node_parents[source])
+                                );
+                                assert_eq!(
+                                    tree.node_mapping_slice(TreeNodeId(i as $word)),
+                                    before.node_mapping_slice(TreeNodeId(source as $word))
+                                );
+                                assert_eq!(
+                                    tree.children_slice(TreeNodeId(i as $word)),
+                                    before
+                                        .children_slice(TreeNodeId(source as $word))
+                                        .iter()
+                                        .copied()
+                                        .map(remap)
+                                        .collect::<Vec<_>>()
+                                );
+                                let fields = |edge: &SkeletonEdge| {
+                                    (
+                                        edge.src,
+                                        edge.dst,
+                                        edge.real_edge,
+                                        edge.virtual_id,
+                                        edge.twin_tree_node,
+                                        edge.twin_edge_idx,
+                                    )
+                                };
+                                let expected: Vec<_> = before
+                                    .skeleton_edges_slice(TreeNodeId(source as $word))
+                                    .iter()
+                                    .copied()
+                                    .map(|mut edge| {
+                                        edge.twin_tree_node = remap(edge.twin_tree_node);
+                                        fields(&edge)
+                                    })
+                                    .collect();
+                                assert_eq!(
+                                    tree.skeleton_edges_slice(TreeNodeId(i as $word))
+                                        .iter()
+                                        .map(fields)
+                                        .collect::<Vec<_>>(),
+                                    expected
+                                );
+                            }
+                            for (actual, original) in [
+                                (&tree.node_mapping_offsets, &before.node_mapping_offsets),
+                                (&tree.skeleton_offsets, &before.skeleton_offsets),
+                                (&tree.children_offsets, &before.children_offsets),
+                            ] {
+                                let mut expected = vec![0 as $word];
+                                for i in 0..n {
+                                    let source = perm(i);
+                                    expected.push(
+                                        expected[i] + original[source + 1] - original[source],
+                                    );
+                                }
+                                assert_eq!(*actual, expected);
+                            }
+                            assert_eq!(
+                                tree.edge_to_tree_node,
+                                before
+                                    .edge_to_tree_node
+                                    .iter()
+                                    .copied()
+                                    .map(remap)
+                                    .collect::<Vec<_>>()
+                            );
+                            let mut expected_min = before.min_real_per_node;
+                            if n != 0 && cache_len == n {
+                                expected_min.swap(0, root);
+                            }
+                            assert_eq!(tree.min_real_per_node, expected_min);
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    root_move_permutation_test!(test_move_root_to_zero_narrow_exact_permutation, crate, u32);
+    root_move_permutation_test!(
+        test_move_root_to_zero_wide_exact_permutation,
+        crate::wide,
+        u64
+    );
+
     fn make_k4() -> Graph {
         let mut g = Graph::with_capacity(4, 6);
         g.add_nodes(4);
@@ -4439,39 +4619,81 @@ mod tests {
     }
 
     #[test]
-    fn test_radix_quotient_groups_are_stable() {
-        let mut pairs = vec![9, 9, 2, 1, 7, 8, 1, 2, 9, 9];
-        let mut labels = vec![10, 11, 12, 13, 14];
-        let mut components = Vec::new();
-        let mut next_virtual = 100;
+    fn test_general_build_preserves_default_dfs_order() {
+        let mut graph = Graph::from_edge_pairs(
+            6,
+            &[0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 0, 0, 2, 4, 2],
+        );
+        let mut reversed = graph.clone();
+        reversed.reverse_adj_lists();
+        graph.add_edges_flat(&[4, 0]);
+        reversed.add_edges_flat(&[4, 0]);
+        assert!(graph.default_adjacency_order);
+        assert!(!reversed.clone().default_adjacency_order);
 
-        extract_parallel_p_bonds_from_quotient(
-            &mut pairs,
-            &mut labels,
-            &mut components,
-            &mut next_virtual,
-        );
+        let native = build_spqr_raw(&graph).tree;
+        let rebuilt = build_spqr_raw(&reversed).tree;
+        assert_same_tree_columns(&native, &rebuilt);
+    }
 
-        assert_eq!(next_virtual, 102);
-        assert_eq!(components.len(), 2);
-        assert_eq!(
-            components[0]
-                .edges
-                .iter()
-                .map(|edge| edge.eid)
-                .collect::<Vec<_>>(),
-            vec![11, 13, 100]
-        );
-        assert_eq!(
-            components[1]
-                .edges
-                .iter()
-                .map(|edge| edge.eid)
-                .collect::<Vec<_>>(),
-            vec![10, 14, 101]
-        );
-        assert_eq!(pairs, vec![1, 2, 9, 9, 7, 8]);
-        assert_eq!(labels, vec![100, 101, 12]);
+    #[test]
+    fn test_releasing_build_preserves_tree_and_original_edges() {
+        let mut with_parallel_and_loop = make_k4();
+        with_parallel_and_loop.add_edge(NodeId(1), NodeId(0));
+        with_parallel_and_loop.add_edge(NodeId(2), NodeId(2));
+        with_parallel_and_loop.reverse_adj_lists();
+        for mut graph in [
+            Graph::with_capacity(3, 0),
+            make_bond(),
+            make_cycle(5),
+            make_k4(),
+            with_parallel_and_loop,
+        ] {
+            let ordinary = build_spqr(&graph);
+            let old_graph = graph.clone();
+            let released = build_spqr_releasing(&mut graph);
+            assert_same_tree_columns(&ordinary.tree, &released.tree);
+            assert_eq!(ordinary.self_loops, released.self_loops);
+            assert_eq!(old_graph.num_nodes(), graph.num_nodes());
+            assert_eq!(old_graph.num_edges(), graph.num_edges());
+            for i in 0..graph.num_edges() {
+                let id = EdgeId(i as u32);
+                let got = graph.edge(id);
+                let expected = old_graph.edge(id);
+                assert_eq!((expected.src, expected.dst), (got.src, got.dst));
+            }
+            assert_eq!(graph.heads.capacity(), 0);
+            assert_eq!(graph.half_edges.capacity(), 0);
+        }
+    }
+
+    fn assert_same_tree_columns(native: &SpqrTree, rebuilt: &SpqrTree) {
+        let edge_columns = |edge: &SkeletonEdge| {
+            (
+                edge.src,
+                edge.dst,
+                edge.real_edge,
+                edge.virtual_id,
+                edge.twin_tree_node,
+                edge.twin_edge_idx,
+            )
+        };
+        assert_eq!(native.root, rebuilt.root);
+        assert_eq!(native.node_types, rebuilt.node_types);
+        assert_eq!(native.node_parents, rebuilt.node_parents);
+        assert_eq!(native.children_offsets, rebuilt.children_offsets);
+        assert_eq!(native.children, rebuilt.children);
+        assert_eq!(native.skeleton_offsets, rebuilt.skeleton_offsets);
+        assert!(native
+            .skeleton_edges
+            .iter()
+            .map(edge_columns)
+            .eq(rebuilt.skeleton_edges.iter().map(edge_columns)));
+        assert_eq!(native.node_mapping_offsets, rebuilt.node_mapping_offsets);
+        assert_eq!(native.node_mapping, rebuilt.node_mapping);
+        assert_eq!(native.skeleton_num_nodes, rebuilt.skeleton_num_nodes);
+        assert_eq!(native.edge_to_tree_node, rebuilt.edge_to_tree_node);
+        assert_eq!(native.min_real_per_node, rebuilt.min_real_per_node);
     }
 
     #[test]

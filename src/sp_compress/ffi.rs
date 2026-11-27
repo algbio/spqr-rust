@@ -899,6 +899,65 @@ fn core_edges_have_no_non_loop_parallel_wide(
     true
 }
 
+enum WideCoreNodeMapper {
+    Dense(Vec<u32>),
+    Sparse(std::collections::HashMap<u64, u64>),
+}
+
+impl WideCoreNodeMapper {
+    fn dense_len(core_nodes: usize, max_original: u64) -> Option<usize> {
+        // u32::MAX marks a missing node, and sparse ids must not force a huge dense map
+        if core_nodes > u32::MAX as usize {
+            return None;
+        }
+        let domain = usize::try_from(max_original.checked_add(1)?).ok()?;
+        let dense_bytes = domain.checked_mul(std::mem::size_of::<u32>())?;
+        // use the dense map only if it is no bigger than the sparse map (16 bytes per node)
+        (dense_bytes <= core_nodes.saturating_mul(16)).then_some(domain)
+    }
+
+    fn new(n_original: u64, inv: &[crate::wide::NodeId]) -> Option<Self> {
+        let max_original = inv.iter().map(|node| node.0).max()?;
+        // Some saved trees lack input_nodes, so take the size from the core ids but check it against a stored bound
+        if max_original == u64::MAX || (n_original != 0 && max_original >= n_original) {
+            return None;
+        }
+        if let Some(domain) = Self::dense_len(inv.len(), max_original) {
+            let mut remap = Vec::new();
+            remap.try_reserve_exact(domain).ok()?;
+            remap.resize(domain, u32::MAX);
+            for (idx, node) in inv.iter().enumerate() {
+                let slot = remap.get_mut(usize::try_from(node.0).ok()?)?;
+                if *slot != u32::MAX {
+                    return None;
+                }
+                *slot = u32::try_from(idx).ok()?;
+            }
+            Some(Self::Dense(remap))
+        } else {
+            let mut remap = std::collections::HashMap::new();
+            remap.try_reserve(inv.len()).ok()?;
+            for (idx, node) in inv.iter().enumerate() {
+                if remap.insert(node.0, u64::try_from(idx).ok()?).is_some() {
+                    return None;
+                }
+            }
+            Some(Self::Sparse(remap))
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, original: u64) -> Option<u64> {
+        match self {
+            Self::Dense(remap) => {
+                let mapped = *remap.get(usize::try_from(original).ok()?)?;
+                (mapped != u32::MAX).then_some(u64::from(mapped))
+            }
+            Self::Sparse(remap) => remap.get(&original).copied(),
+        }
+    }
+}
+
 fn build_core_spqr_wide_timed(
     macro_tree: &crate::sp_compress::wide::SpTree,
     timings: Option<&mut SpCompressTimings>,
@@ -910,24 +969,24 @@ fn build_core_spqr_wide_timed(
     let mut timings = timings;
     let t_graph = Instant::now();
     let inv = macro_tree.core_nodes.clone();
-    let mut remap = std::collections::HashMap::with_capacity(inv.len().saturating_mul(2));
-    for (idx, node) in inv.iter().enumerate() {
-        remap.insert(node.0, idx as u64);
-    }
+    let Some(remap) = WideCoreNodeMapper::new(macro_tree.stats.input_nodes, &inv) else {
+        return (None, inv);
+    };
 
     let mut graph = crate::wide::Graph::with_capacity(inv.len(), macro_tree.core_edges.len());
     graph.add_nodes_fast(inv.len());
     let mut has_self_loop = false;
     for ce in &macro_tree.core_edges {
-        let Some(&u_remap) = remap.get(&ce.u) else {
+        let Some(u_remap) = remap.lookup(ce.u) else {
             return (None, inv);
         };
-        let Some(&v_remap) = remap.get(&ce.v) else {
+        let Some(v_remap) = remap.lookup(ce.v) else {
             return (None, inv);
         };
         has_self_loop |= u_remap == v_remap;
         graph.add_edge(crate::wide::NodeId(u_remap), crate::wide::NodeId(v_remap));
     }
+    drop(remap);
     if let Some(t) = timings.as_mut() {
         t.t_core_graph_build_us = t_graph.elapsed().as_micros() as u64;
     }
@@ -4383,6 +4442,105 @@ pub unsafe extern "C" fn sp_compress_reconstruct_with_timings_ffi_u64(
 mod tests {
     use super::*;
     use crate::EdgeId;
+
+    #[test]
+    fn wide_core_remap_bounds_dense_storage_and_keeps_sparse_ids_wide() {
+        use crate::wide::NodeId as WideNodeId;
+
+        // isolated nodes don't make the map bigger
+        let nodes = [WideNodeId(3), WideNodeId(0), WideNodeId(1)];
+        let dense = WideCoreNodeMapper::new(u64::MAX, &nodes).unwrap();
+        assert!(matches!(&dense, WideCoreNodeMapper::Dense(map) if map.len() == 4));
+        for (idx, node) in nodes.iter().enumerate() {
+            assert_eq!(dense.lookup(node.0), Some(idx as u64));
+        }
+        assert_eq!(dense.lookup(2), None);
+        assert_eq!(dense.lookup(4), None);
+        assert_eq!(dense.lookup(u64::MAX), None);
+
+        let base = 1u64 << 40;
+        let nodes = [WideNodeId(base + 3), WideNodeId(base), WideNodeId(base + 1)];
+        let sparse = WideCoreNodeMapper::new(base + 4, &nodes).unwrap();
+        assert!(matches!(&sparse, WideCoreNodeMapper::Sparse(map) if map.len() == 3));
+        for (idx, node) in nodes.iter().enumerate() {
+            assert_eq!(sparse.lookup(node.0), Some(idx as u64));
+        }
+        assert_eq!(sparse.lookup(base + 2), None);
+
+        assert_eq!(WideCoreNodeMapper::dense_len(2, 7), Some(8));
+        assert_eq!(WideCoreNodeMapper::dense_len(2, 8), None);
+        assert_eq!(WideCoreNodeMapper::dense_len(2, u64::MAX), None);
+        if usize::BITS > 32 {
+            let max_count = u32::MAX as usize;
+            assert_eq!(WideCoreNodeMapper::dense_len(max_count, 3), Some(4));
+            assert_eq!(WideCoreNodeMapper::dense_len(max_count + 1, 3), None);
+        }
+    }
+
+    #[test]
+    fn wide_core_remap_rejects_invalid_nodes_and_missing_endpoints() {
+        use crate::wide::NodeId as WideNodeId;
+
+        let base = 1u64 << 40;
+        for (bound, nodes) in [
+            (4, vec![WideNodeId(4)]),
+            (0, vec![WideNodeId(u64::MAX)]),
+            (4, vec![WideNodeId(1), WideNodeId(1)]),
+            (base + 4, vec![WideNodeId(base), WideNodeId(base)]),
+            (0, vec![]),
+        ] {
+            assert!(WideCoreNodeMapper::new(bound, &nodes).is_none());
+        }
+
+        for (base, missing) in [(0, 2), (0, 5), (base, base + 2)] {
+            let mut tree = crate::sp_compress::wide::SpTree::default();
+            tree.core_nodes = [0, 1, 3, 4].map(|v| WideNodeId(base + v)).to_vec();
+            tree.stats.input_nodes = base + 6;
+            tree.core_edges.push(crate::sp_compress::wide::CoreEdge {
+                u: base,
+                v: missing,
+                child: 0,
+            });
+            let (core, inv) = build_core_spqr_wide_timed(&tree, None);
+            assert!(core.is_none());
+            assert_eq!(inv, tree.core_nodes);
+        }
+    }
+
+    #[test]
+    fn wide_core_remap_preserves_spqr_and_legacy_unknown_node_bounds() {
+        use crate::wide::NodeId as WideNodeId;
+
+        let edges = [(1, 3), (1, 0), (1, 2), (3, 0), (3, 2), (0, 2)];
+        for base in [0, 1u64 << 40] {
+            // keep the inverse unsorted on purpose, as some snapshots do
+            let nodes = [2, 0, 3, 1].map(|v| WideNodeId(base + v));
+            for extras in [vec![], vec![(3, 1)], vec![(3, 1), (2, 2)]] {
+                let local_edges: Vec<_> = edges.iter().copied().chain(extras).collect();
+                let mut expected_graph = crate::wide::Graph::with_capacity(4, local_edges.len());
+                expected_graph.add_nodes_fast(4);
+                let mut tree = crate::sp_compress::wide::SpTree::default();
+                tree.core_nodes = nodes.to_vec();
+                for (child, &(u, v)) in local_edges.iter().enumerate() {
+                    expected_graph.add_edge(WideNodeId(u as u64), WideNodeId(v as u64));
+                    tree.core_edges.push(crate::sp_compress::wide::CoreEdge {
+                        u: nodes[u].0,
+                        v: nodes[v].0,
+                        child: child as u64,
+                    });
+                }
+                let (expected, _) = crate::wide::build_spqr_raw_timed(&expected_graph);
+                for input_nodes in [0, base + 4] {
+                    tree.stats.input_nodes = input_nodes;
+                    let (actual, inv) = build_core_spqr_wide_timed(&tree, None);
+                    let actual = actual.expect("valid core with known or legacy unknown node bound");
+                    assert_eq!(inv, nodes);
+                    assert!(actual.tree == expected.tree);
+                    assert_eq!(actual.self_loops, expected.self_loops);
+                }
+            }
+        }
+    }
 
     fn split_u40(values: &[u64]) -> (Vec<u32>, Vec<u8>) {
         (

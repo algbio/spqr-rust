@@ -102,6 +102,12 @@ typedef struct SkeletonEdgeInfo64 {
 
 SpqrGraphFFI64* spqr_graph_new_u64(uint64_t node_capacity, uint64_t edge_capacity);
 SpqrGraphFFI64* spqr_graph_new_edge_storage_u64(uint64_t num_nodes, uint64_t num_edges);
+/* Compact endpoint columns with uint64_t edge IDs and counts. */
+SpqrGraphFFI64* spqr_graph_new_split_edge_storage_u32(uint64_t num_nodes,
+                                                    uint64_t num_edges);
+uint32_t* spqr_graph_split_edge_storage_source_mut_u32(SpqrGraphFFI64* graph);
+bool spqr_graph_allocate_split_edge_storage_target_u32(SpqrGraphFFI64* graph);
+uint32_t* spqr_graph_split_edge_storage_target_mut_u32(SpqrGraphFFI64* graph);
 SpqrGraphFFI64* spqr_graph_new_packed_edge_storage_u40(uint64_t num_nodes,
                                                        uint64_t num_edges);
 SpqrGraphFFI64* spqr_graph_new_split_packed_edge_storage_u40(uint64_t num_nodes,
@@ -132,6 +138,10 @@ bool spqr_graph_copy_edges_u64(const SpqrGraphFFI64* graph,
                                uint64_t count);
 bool spqr_graph_packed_half_edges_u40(const SpqrGraphFFI64* graph,
                                       SpqrPackedU40Column64* out);
+/* Borrowed columns contain spqr_graph_num_edges_u64(graph) entries. */
+bool spqr_graph_split_edges_u32(const SpqrGraphFFI64* graph,
+                                const uint32_t** source,
+                                const uint32_t** target);
 bool spqr_graph_split_packed_edges_u40(const SpqrGraphFFI64* graph,
                                        SpqrPackedU40Column64* source,
                                        SpqrPackedU40Column64* target);
@@ -229,7 +239,13 @@ const uint64_t* spqr_wide_bc_tree_cut_vertices_u64(const SpqrWideBCTreeFFI* tree
                                                    uint64_t* out_len);
 SpqrResult64* spqr_build_u64(const SpqrGraphFFI64* graph);
 SpqrResult64* spqr_build_u64_releasing(SpqrGraphFFI64* graph);
+/* Stats keeps the original endpoints and canonical tree with an empty edge owner map. */
+SpqrResult64* spqr_build_u64_stats_releasing(SpqrGraphFFI64* graph);
+/* Stats consumes the graph's edge storage. The caller still frees the graph handle. */
+SpqrResult64* spqr_build_u64_stats_consuming(SpqrGraphFFI64* graph);
 SpqrPayloadResult64* spqr_build_u64_payload_releasing(SpqrGraphFFI64* graph);
+/* Requires a biconnected graph without self-loops or parallel edges. */
+SpqrPayloadResult64* spqr_build_u64_simple_payload_releasing(SpqrGraphFFI64* graph);
 void spqr_payload_result_free_u64(SpqrPayloadResult64* result);
 const SpqrPayloadTree64* spqr_payload_result_tree_u64(const SpqrPayloadResult64* result);
 bool spqr_payload_tree_columns_u64(const SpqrPayloadTree64* tree,
@@ -434,6 +450,9 @@ void spqr_bc_bulk_export(const SpqrBCTreeFFI* bc,
 // SPQR tree
 
 SpqrResult* spqr_build(const SpqrGraphFFI* graph);  // graph should be biconnected
+// takes the graph and frees its adjacency while solving
+// afterwards only endpoints, counts and spqr_graph_free may be used
+SpqrResult* spqr_build_releasing(SpqrGraphFFI* graph);
 SpqrResult* spqr_build_no_multi_edges(const SpqrGraphFFI* graph);  // graph already has no parallel edges
 void spqr_result_free(SpqrResult* result);
 

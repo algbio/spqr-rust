@@ -19,6 +19,12 @@ fn packed_half_edge_count(num_edges: usize) -> Option<usize> {
     (half_edges <= isize::MAX as usize / std::mem::size_of::<u32>()).then_some(half_edges)
 }
 
+fn split_u32_storage_fits(num_nodes: usize, num_edges: usize) -> bool {
+    num_nodes <= u32::MAX as usize
+        && num_edges <= isize::MAX as usize / std::mem::size_of::<u32>()
+        && num_edges.checked_mul(2).is_some()
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
@@ -160,6 +166,11 @@ fn compact_interleaved<T: PackedNode>(
 #[derive(Clone)]
 enum NodeColumn {
     Compact(Vec<u32>),
+    SplitCompact {
+        source: Vec<u32>,
+        target: Vec<u32>,
+        target_ready: bool,
+    },
     Packed {
         low: Vec<u32>,
         high: Vec<u8>,
@@ -185,6 +196,14 @@ impl NodeColumn {
                 let unused = (values.capacity() - values.len()) as u128 * 4;
                 if Self::worth_shrinking(values.len(), values.capacity(), unused) {
                     values.shrink_to_fit();
+                }
+            }
+            Self::SplitCompact { source, target, .. } => {
+                let unused = ((source.capacity() - source.len()) as u128
+                    + (target.capacity() - target.len()) as u128) * 4;
+                if Self::worth_shrinking(source.len(), source.capacity(), unused) {
+                    source.shrink_to_fit();
+                    target.shrink_to_fit();
                 }
             }
             Self::Packed { low, high } => {
@@ -243,6 +262,10 @@ impl NodeColumn {
     fn len(&self) -> usize {
         match self {
             Self::Compact(values) => values.len(),
+            Self::SplitCompact { source, .. } => source
+                .len()
+                .checked_mul(2)
+                .expect("split edge storage is too large"),
             Self::Packed { low, .. } => low.len(),
             Self::SplitPacked { source_low, .. } => source_low
                 .len()
@@ -260,7 +283,9 @@ impl NodeColumn {
                 low.reserve(additional_edges * 2);
                 high.reserve(additional_edges * 2);
             }
-            Self::SplitPacked { .. } => panic!("cannot reserve split edge storage"),
+            Self::SplitCompact { .. } | Self::SplitPacked { .. } => {
+                panic!("cannot reserve split edge storage")
+            }
             Self::Wide(values) => values.reserve(additional_edges * 2),
         }
     }
@@ -274,7 +299,9 @@ impl NodeColumn {
                 low.push(value.0 as u32);
                 high.push((value.0 >> 32) as u8);
             }
-            Self::SplitPacked { .. } => panic!("cannot append to split edge storage"),
+            Self::SplitCompact { .. } | Self::SplitPacked { .. } => {
+                panic!("cannot append to split edge storage")
+            }
             Self::Wide(values) => values.push(value.0),
         }
     }
@@ -283,6 +310,11 @@ impl NodeColumn {
     fn get(&self, index: usize) -> NodeId {
         match self {
             Self::Compact(values) => <u32 as PackedNode>::unpack(values[index]),
+            Self::SplitCompact { source, target, target_ready } => {
+                assert!(*target_ready, "split edge storage is incomplete");
+                let edge = index / 2;
+                NodeId(if index & 1 == 0 { target[edge] } else { source[edge] } as u64)
+            }
             Self::Packed { low, high } => NodeId(low[index] as u64 | ((high[index] as u64) << 32)),
             Self::SplitPacked {
                 source_low,
@@ -307,6 +339,47 @@ impl NodeColumn {
         Self::Packed {
             low: vec![0; len],
             high: vec![0; len],
+        }
+    }
+
+    fn split_compact_with_source_len(len: usize) -> Self {
+        Self::SplitCompact {
+            source: vec![0; len],
+            target: Vec::new(),
+            target_ready: false,
+        }
+    }
+
+    fn split_compact_source_mut(&mut self) -> Option<&mut [u32]> {
+        match self {
+            Self::SplitCompact { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
+    fn allocate_split_compact_target(&mut self) -> bool {
+        match self {
+            Self::SplitCompact { source, target, target_ready } if !*target_ready => {
+                target.resize(source.len(), 0);
+                *target_ready = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn split_compact_target_mut(&mut self) -> Option<&mut [u32]> {
+        match self {
+            Self::SplitCompact { target, target_ready: true, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn split_compact_parts(&self) -> Option<(&[u32], &[u32])> {
+        match self {
+            Self::SplitCompact { source, target, target_ready: true }
+                if source.len() == target.len() => Some((source, target)),
+            _ => None,
         }
     }
 
@@ -409,6 +482,28 @@ impl NodeColumn {
         match self {
             Self::Compact(values) => {
                 compact_interleaved(values, old_edge_count, &mut keep, synthetic, &mut emit)
+            }
+            Self::SplitCompact { source, target, target_ready } => {
+                assert!(*target_ready, "split edge storage is incomplete");
+                let mut output = 0;
+                for edge in 0..old_edge_count {
+                    if !keep(edge) {
+                        continue;
+                    }
+                    let kept_source = source[edge];
+                    let kept_target = target[edge];
+                    source[output] = kept_source;
+                    target[output] = kept_target;
+                    emit(edge as u64, kept_source as u64, kept_target as u64);
+                    output += 1;
+                }
+                source.truncate(output);
+                target.truncate(output);
+                for &(src, dst, virtual_id) in synthetic {
+                    source.push(<u32 as PackedNode>::pack(src));
+                    target.push(<u32 as PackedNode>::pack(dst));
+                    emit(virtual_id, src, dst);
+                }
             }
             Self::Packed { low, high } => {
                 let mut output = 0;
@@ -724,6 +819,7 @@ const TREE_PEEL_MIN_NODES: usize = 1 << 28;
 
 trait U64Column: Sized {
     const RADIX_PASSES: usize;
+    const VALUE_LIMIT: u64 = INVALID;
 
     fn with_capacity(capacity: usize) -> Self;
     fn filled(len: usize, value: u64) -> Self;
@@ -823,6 +919,7 @@ impl PackedU40Column {
 
 impl U64Column for PackedU40Column {
     const RADIX_PASSES: usize = 3;
+    const VALUE_LIMIT: u64 = U40_MAX;
 
     fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -890,6 +987,7 @@ impl U64Column for PackedU40Column {
 trait NodeMappingStorage: Sized {
     fn empty() -> Self;
     fn node_count(&self) -> usize;
+    fn node(&self, index: usize) -> NodeId;
     fn push_node(&mut self, node: NodeId);
 }
 
@@ -902,6 +1000,11 @@ impl NodeMappingStorage for Vec<NodeId> {
     #[inline(always)]
     fn node_count(&self) -> usize {
         Vec::len(self)
+    }
+
+    #[inline(always)]
+    fn node(&self, index: usize) -> NodeId {
+        self[index]
     }
 
     #[inline(always)]
@@ -919,6 +1022,11 @@ impl NodeMappingStorage for PackedU40Column {
     #[inline(always)]
     fn node_count(&self) -> usize {
         self.low.len()
+    }
+
+    #[inline(always)]
+    fn node(&self, index: usize) -> NodeId {
+        NodeId(self.value(index))
     }
 
     #[inline(always)]
@@ -970,6 +1078,48 @@ impl I64Column for Vec<i64> {
     #[inline(always)]
     fn push_value(&mut self, value: i64) {
         self.push(value);
+    }
+}
+
+// DFS ranks and subtree sizes are never negative. Rank n is valid, even u32::MAX
+struct CompactRankColumn(Vec<u32>);
+
+impl CompactRankColumn {
+    #[inline(always)]
+    fn encode(value: i64) -> u32 {
+        u32::try_from(value).expect("node rank does not fit in a 32-bit column")
+    }
+}
+
+impl I64Column for CompactRankColumn {
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    #[inline]
+    fn filled(len: usize, value: i64) -> Self {
+        Self(vec![Self::encode(value); len])
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn value(&self, index: usize) -> i64 {
+        self.0[index] as i64
+    }
+
+    #[inline(always)]
+    fn set_value(&mut self, index: usize, value: i64) {
+        self.0[index] = Self::encode(value);
+    }
+
+    #[inline(always)]
+    fn push_value(&mut self, value: i64) {
+        self.0.push(Self::encode(value));
     }
 }
 
@@ -1157,13 +1307,17 @@ const TRICONN_PACKED_MIN_SAVINGS: u128 = 24u128 << 30;
 const COMPONENT_MERGE_PACKED_MIN_SAVINGS: u128 = 8u128 << 30;
 
 enum StackValues {
+    Compact(Vec<u32>),
     Plain(Vec<i64>),
     Packed { low: Vec<u32>, high: Vec<u8> },
 }
 
 impl StackValues {
-    fn new(capacity: usize, packed: bool) -> Self {
-        let mut values = if packed {
+    fn new(capacity: usize, node_count: u64) -> Self {
+        // stack entries include rank n, and u32::MAX stands for -1
+        let mut values = if node_count < u32::MAX as u64 {
+            Self::Compact(Vec::with_capacity(capacity.max(1)))
+        } else if node_count <= STACK_PACKED_MAX {
             Self::Packed {
                 low: Vec::with_capacity(capacity.max(1)),
                 high: Vec::with_capacity(capacity.max(1)),
@@ -1178,6 +1332,11 @@ impl StackValues {
     #[inline(always)]
     fn ensure_slot(&mut self, index: usize) {
         match self {
+            Self::Compact(values) => {
+                if values.len() <= index {
+                    values.push(0);
+                }
+            }
             Self::Plain(values) => {
                 if values.len() <= index {
                     values.push(0);
@@ -1195,6 +1354,14 @@ impl StackValues {
     #[inline(always)]
     fn get(&self, index: usize) -> i64 {
         match self {
+            Self::Compact(values) => {
+                let value = values[index];
+                if value == u32::MAX {
+                    -1
+                } else {
+                    value as i64
+                }
+            }
             Self::Plain(values) => values[index],
             Self::Packed { low, high } => {
                 let value = low[index] as u64 | ((high[index] as u64) << 32);
@@ -1210,6 +1377,17 @@ impl StackValues {
     #[inline(always)]
     fn set(&mut self, index: usize, value: i64) {
         match self {
+            Self::Compact(values) => {
+                values[index] = if value == -1 {
+                    u32::MAX
+                } else {
+                    assert!(
+                        value >= 0 && value < u32::MAX as i64,
+                        "stack value does not fit beside the 32-bit sentinel"
+                    );
+                    value as u32
+                };
+            }
             Self::Plain(values) => values[index] = value,
             Self::Packed { low, high } => {
                 let encoded = if value < 0 {
@@ -1383,7 +1561,8 @@ impl Graph {
                 NodeColumn::Wide(values) => {
                     Self::fill_parallel_targets(values, &mut next, src, dst, &atomic_heads)
                 }
-                NodeColumn::Packed { .. } | NodeColumn::SplitPacked { .. } => unreachable!(),
+                NodeColumn::SplitCompact { .. } | NodeColumn::Packed { .. }
+                | NodeColumn::SplitPacked { .. } => unreachable!(),
             }
             NextColumn::Plain(next)
         } else if half_edge_count <= u32::MAX as usize {
@@ -1395,7 +1574,8 @@ impl Graph {
                 NodeColumn::Wide(values) => {
                     Self::fill_parallel_targets(values, &mut next, src, dst, &atomic_heads)
                 }
-                NodeColumn::Packed { .. } | NodeColumn::SplitPacked { .. } => unreachable!(),
+                NodeColumn::SplitCompact { .. } | NodeColumn::Packed { .. }
+                | NodeColumn::SplitPacked { .. } => unreachable!(),
             }
             NextColumn::Plain(next)
         } else {
@@ -1420,7 +1600,8 @@ impl Graph {
                     dst,
                     &atomic_heads,
                 ),
-                NodeColumn::Packed { .. } | NodeColumn::SplitPacked { .. } => unreachable!(),
+                NodeColumn::SplitCompact { .. } | NodeColumn::Packed { .. }
+                | NodeColumn::SplitPacked { .. } => unreachable!(),
             }
             NextColumn::Packed { low: next, high }
         };
@@ -1546,6 +1727,10 @@ impl Graph {
         self.targets.packed_parts()
     }
 
+    pub(crate) fn split_edge_storage_u32(&self) -> Option<(&[u32], &[u32])> {
+        self.targets.split_compact_parts()
+    }
+
     pub(crate) fn split_packed_edge_storage(&self) -> Option<(&[u32], &[u8], &[u32], &[u8])> {
         self.targets.split_packed_parts()
     }
@@ -1573,6 +1758,22 @@ impl Graph {
         })
     }
 
+    pub(crate) fn with_split_edge_storage_u32(
+        num_nodes: usize,
+        num_edges: usize,
+    ) -> Option<Self> {
+        // Node ids keep u32::MAX as a marker, edge ids stay 64 bit
+        if !split_u32_storage_fits(num_nodes, num_edges) {
+            return None;
+        }
+        Some(Graph {
+            node_count: num_nodes,
+            heads: HeadColumn::Plain(Vec::new()),
+            targets: NodeColumn::split_compact_with_source_len(num_edges),
+            next: NextColumn::Plain(Vec::new()),
+        })
+    }
+
     pub(crate) fn with_split_packed_edge_storage(
         num_nodes: usize,
         num_edges: usize,
@@ -1595,10 +1796,32 @@ impl Graph {
         }
         match &mut self.targets {
             NodeColumn::Wide(values) => Some(values),
-            NodeColumn::Compact(_) | NodeColumn::Packed { .. } | NodeColumn::SplitPacked { .. } => {
+            NodeColumn::Compact(_) | NodeColumn::SplitCompact { .. }
+            | NodeColumn::Packed { .. } | NodeColumn::SplitPacked { .. } => {
                 None
             }
         }
+    }
+
+    pub(crate) fn split_edge_storage_source_mut_u32(&mut self) -> Option<&mut [u32]> {
+        if !self.heads.is_empty() || !self.next.is_empty() {
+            return None;
+        }
+        self.targets.split_compact_source_mut()
+    }
+
+    pub(crate) fn allocate_split_edge_storage_target_u32(&mut self) -> bool {
+        if !self.heads.is_empty() || !self.next.is_empty() {
+            return false;
+        }
+        self.targets.allocate_split_compact_target()
+    }
+
+    pub(crate) fn split_edge_storage_target_mut_u32(&mut self) -> Option<&mut [u32]> {
+        if !self.heads.is_empty() || !self.next.is_empty() {
+            return None;
+        }
+        self.targets.split_compact_target_mut()
     }
 
     pub(crate) fn packed_edge_storage_low_mut(&mut self) -> Option<&mut [u32]> {
@@ -1658,6 +1881,11 @@ impl Graph {
 
     pub(crate) fn finalize_edge_storage(&mut self) -> bool {
         if !self.heads.is_empty() || !self.next.is_empty() {
+            return false;
+        }
+        if matches!(&self.targets, NodeColumn::SplitCompact { .. })
+            && self.targets.split_compact_parts().is_none()
+        {
             return false;
         }
         if matches!(&self.targets, NodeColumn::SplitPacked { .. })
@@ -1942,9 +2170,9 @@ impl GraphAccess for GraphRef<'_> {
     fn release_adjacency(&mut self) {}
 }
 
-struct GraphMut<'a>(&'a mut Graph);
+struct GraphMut<'a, const COMPACT_WORK_GRAPH: bool>(&'a mut Graph);
 
-impl Deref for GraphMut<'_> {
+impl<const COMPACT_WORK_GRAPH: bool> Deref for GraphMut<'_, COMPACT_WORK_GRAPH> {
     type Target = Graph;
 
     fn deref(&self) -> &Self::Target {
@@ -1952,7 +2180,7 @@ impl Deref for GraphMut<'_> {
     }
 }
 
-impl GraphAccess for GraphMut<'_> {
+impl<const COMPACT_WORK_GRAPH: bool> GraphAccess for GraphMut<'_, COMPACT_WORK_GRAPH> {
     #[inline(always)]
     fn release_adjacency(&mut self) {
         self.0.release_adjacency();
@@ -1968,7 +2196,11 @@ impl GraphAccess for GraphMut<'_> {
         self_loops: SelfLoopFlags<'_>,
         synthetic: &[(u64, u64, u64)],
     ) -> Option<L> {
-        Some(self.0.compact_work_graph(consumed, self_loops, synthetic))
+        if COMPACT_WORK_GRAPH {
+            Some(self.0.compact_work_graph(consumed, self_loops, synthetic))
+        } else {
+            None
+        }
     }
 }
 
@@ -2502,7 +2734,7 @@ impl SpqrPayloadTree {
     }
 
     #[cfg(test)]
-    fn into_tree(self) -> SpqrTree {
+    pub(crate) fn into_tree(self) -> SpqrTree {
         let skeleton_edges = (0..self.skeleton_edges.len())
             .map(|index| self.skeleton_edges.get(index))
             .collect();
@@ -2679,12 +2911,19 @@ impl SpqrTree {
         num_skel_nodes: u64,
         edges: Vec<SkeletonEdge>,
         node_to_original: Vec<NodeId>,
+        track_edge_mapping: bool,
     ) -> Self {
-        let mut edge_to_tree_node = vec![TreeNodeId::INVALID; num_edges];
+        let mut edge_to_tree_node = if track_edge_mapping {
+            vec![TreeNodeId::INVALID; num_edges]
+        } else {
+            Vec::new()
+        };
         let mut min_real: u64 = u64::MAX;
         for edge in &edges {
             if edge.real_edge.is_valid() {
-                edge_to_tree_node[edge.real_edge.idx()] = TreeNodeId(0);
+                if track_edge_mapping {
+                    edge_to_tree_node[edge.real_edge.idx()] = TreeNodeId(0);
+                }
                 if edge.real_edge.0 < min_real {
                     min_real = edge.real_edge.0;
                 }
@@ -2794,7 +3033,7 @@ impl AssembledSpqrTree<PackedSkeletonEdges, PackedU40Column> {
     }
 }
 
-struct SpqrTreeBuilder<E, M, const TRACK_EDGE_MAPPING: bool> {
+struct SpqrTreeBuilder<E, M, const TRACK_EDGE_MAPPING: bool, const TRACK_MIN_REAL: bool> {
     node_types: Vec<SpqrNodeType>,
     node_parents: Vec<TreeNodeId>,
     skeleton_num_nodes: Vec<u64>,
@@ -2806,8 +3045,12 @@ struct SpqrTreeBuilder<E, M, const TRACK_EDGE_MAPPING: bool> {
     min_real_per_node: Vec<u64>,
 }
 
-impl<E: SkeletonEdgeStorage, M: NodeMappingStorage, const TRACK_EDGE_MAPPING: bool>
-    SpqrTreeBuilder<E, M, TRACK_EDGE_MAPPING>
+impl<
+        E: SkeletonEdgeStorage,
+        M: NodeMappingStorage,
+        const TRACK_EDGE_MAPPING: bool,
+        const TRACK_MIN_REAL: bool,
+    > SpqrTreeBuilder<E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL>
 {
     #[inline]
     fn new(num_edges: usize, nodes: usize, skeleton_edges: usize) -> Self {
@@ -2828,7 +3071,7 @@ impl<E: SkeletonEdgeStorage, M: NodeMappingStorage, const TRACK_EDGE_MAPPING: bo
             } else {
                 Vec::new()
             },
-            min_real_per_node: if TRACK_EDGE_MAPPING {
+            min_real_per_node: if TRACK_MIN_REAL {
                 Vec::with_capacity(nodes)
             } else {
                 Vec::new()
@@ -2842,7 +3085,7 @@ impl<E: SkeletonEdgeStorage, M: NodeMappingStorage, const TRACK_EDGE_MAPPING: bo
         self.node_types.push(node_type);
         self.node_parents.push(TreeNodeId::INVALID);
         self.skeleton_num_nodes.push(0);
-        if TRACK_EDGE_MAPPING {
+        if TRACK_MIN_REAL {
             self.min_real_per_node.push(u64::MAX);
         }
         tid
@@ -2853,6 +3096,8 @@ impl<E: SkeletonEdgeStorage, M: NodeMappingStorage, const TRACK_EDGE_MAPPING: bo
         if edge.real_edge.is_valid() {
             if TRACK_EDGE_MAPPING {
                 self.edge_to_tree_node[edge.real_edge.idx()] = tid;
+            }
+            if TRACK_MIN_REAL {
                 let minimum = &mut self.min_real_per_node[tid.idx()];
                 *minimum = (*minimum).min(edge.real_edge.0);
             }
@@ -3496,13 +3741,26 @@ trait TreeAssembly {
     fn counts(tree: &Self::Tree) -> (usize, usize, usize, usize);
 }
 
-struct GeneralTreeAssembly;
+struct GeneralTreeAssembly<const RELEASE_INPUT_EDGES: bool = false>;
 
-impl TreeAssembly for GeneralTreeAssembly {
+impl<const RELEASE_INPUT_EDGES: bool> TreeAssembly for GeneralTreeAssembly<RELEASE_INPUT_EDGES> {
     type Tree = SpqrTree;
 
     fn from_tree(tree: SpqrTree) -> Self::Tree {
         tree
+    }
+
+    fn release_input_graph<G: GraphAccess>(graph: &mut G) {
+        if RELEASE_INPUT_EDGES {
+            graph.release_adjacency();
+            graph.release_edge_storage();
+        }
+    }
+
+    fn release_input_edges<G: GraphAccess>(graph: &mut G) {
+        if RELEASE_INPUT_EDGES {
+            graph.release_edge_storage();
+        }
     }
 
     fn assemble<CE: ComponentEdges>(
@@ -3628,7 +3886,10 @@ pub fn build_spqr(graph: &Graph) -> SpqrResult {
     SpqrResult { tree, self_loops }
 }
 
-pub(crate) fn build_spqr_releasing(graph: &mut Graph) -> SpqrResult {
+pub(crate) fn build_spqr_releasing<const RELEASE_INPUT_EDGES: bool>(
+    graph: &mut Graph,
+    track_edge_mapping: bool,
+) -> SpqrResult {
     let m = graph.num_edges();
     let mut self_loops = Vec::new();
     let mut is_self_loop = vec![false; m];
@@ -3640,13 +3901,17 @@ pub(crate) fn build_spqr_releasing(graph: &mut Graph) -> SpqrResult {
         }
     }
 
-    let mut tree = build_spqr_tree_filtered_releasing_impl(
-        graph,
+    // The stats code reads the input endpoints again later
+    let mut view = GraphMut::<RELEASE_INPUT_EDGES>(graph);
+    let mut tree = build_spqr_tree_filtered_view::<_, GeneralTreeAssembly<RELEASE_INPUT_EDGES>>(
+        &mut view,
         SelfLoopFlags::from_slice(&is_self_loop),
         None,
         MultiEdgeMode::General,
-        true,
+        track_edge_mapping,
     );
+    // empty, parallel and simple cycle cases skip the DFS release
+    view.release_adjacency();
     tree.canonicalize_root();
     tree.canonicalize_skeleton_node_order();
     tree.canonicalize_skeleton_edge_orientation();
@@ -3673,6 +3938,16 @@ pub(crate) fn build_spqr_payload_releasing(graph: &mut Graph) -> SpqrPayloadResu
         } else {
             MultiEdgeMode::General
         },
+    );
+    SpqrPayloadResult { tree }
+}
+
+pub(crate) fn build_simple_spqr_payload_releasing(graph: &mut Graph) -> SpqrPayloadResult {
+    let tree = build_spqr_payload_tree_filtered_releasing_impl(
+        graph,
+        SelfLoopFlags::none(),
+        None,
+        MultiEdgeMode::KnownSimple,
     );
     SpqrPayloadResult { tree }
 }
@@ -3889,7 +4164,7 @@ fn build_spqr_tree_filtered_releasing_impl(
     multi_edges: MultiEdgeMode,
     track_edge_mapping: bool,
 ) -> SpqrTree {
-    let mut view = GraphMut(graph);
+    let mut view = GraphMut::<true>(graph);
     build_spqr_tree_filtered_view::<_, GeneralTreeAssembly>(
         &mut view,
         self_loops,
@@ -3905,7 +4180,7 @@ fn build_spqr_payload_tree_filtered_releasing_impl(
     timings: Option<&mut SpqrRawBuildTimings>,
     multi_edges: MultiEdgeMode,
 ) -> SpqrPayloadTree {
-    let mut view = GraphMut(graph);
+    let mut view = GraphMut::<true>(graph);
     build_spqr_tree_filtered_view::<_, PayloadTreeAssembly>(
         &mut view,
         self_loops,
@@ -3990,13 +4265,14 @@ fn build_spqr_tree_filtered_view_impl<
     let m = graph.num_edges();
     let m_real = m - self_loops.count();
 
+    let mapping_edges = if track_edge_mapping { m } else { 0 };
     if n == 0 || m_real == 0 {
         add_timing!(t_precheck_us, t_precheck);
-        return finish_spqr_tree::<G, A>(graph, SpqrTree::empty(m));
+        return finish_spqr_tree::<G, A>(graph, SpqrTree::empty(mapping_edges));
     }
     if n == 1 {
         add_timing!(t_precheck_us, t_precheck);
-        return finish_spqr_tree::<G, A>(graph, SpqrTree::empty(m));
+        return finish_spqr_tree::<G, A>(graph, SpqrTree::empty(mapping_edges));
     }
     if m_real == 1 {
         let mut eid_real = 0;
@@ -4018,7 +4294,14 @@ fn build_spqr_tree_filtered_view_impl<
         add_timing!(t_precheck_us, t_precheck);
         return finish_spqr_tree::<G, A>(
             graph,
-            SpqrTree::single_node(m, SpqrNodeType::P, 2, edges, vec![e.src, e.dst]),
+            SpqrTree::single_node(
+                m,
+                SpqrNodeType::P,
+                2,
+                edges,
+                vec![e.src, e.dst],
+                track_edge_mapping,
+            ),
         );
     }
 
@@ -4041,10 +4324,11 @@ fn build_spqr_tree_filtered_view_impl<
     }
     if n == 2 || (all_between_01 && has_non_loop_node[0]) {
         add_timing!(t_precheck_us, t_precheck);
-        return finish_spqr_tree::<G, A>(graph, build_parallel_case(graph.as_graph(), self_loops));
+        let tree = build_parallel_case(graph.as_graph(), self_loops, track_edge_mapping);
+        return finish_spqr_tree::<G, A>(graph, tree);
     }
 
-    if let Some(tree) = try_build_simple_cycle(graph.as_graph(), self_loops) {
+    if let Some(tree) = try_build_simple_cycle(graph.as_graph(), self_loops, track_edge_mapping) {
         add_timing!(t_precheck_us, t_precheck);
         return finish_spqr_tree::<G, A>(graph, tree);
     }
@@ -4105,6 +4389,8 @@ fn build_spqr_tree_filtered_view_impl<
                 {
                     weid_to_label = labels;
                 } else {
+                    // splitting is done reading the input adjacency. From here the DFS reads the work graph
+                    graph.release_adjacency();
                     let real_count = (0..m)
                         .filter(|&i| !consumed[i] && !self_loops.is_loop(i))
                         .count();
@@ -4155,7 +4441,7 @@ fn build_spqr_tree_filtered_view_impl<
     let t_triconn = Instant::now();
     let mut wcomps = if used_triconn {
         if let Some(work) = owned_wg.as_mut() {
-            let mut work_view = GraphMut(work);
+            let mut work_view = GraphMut::<true>(work);
             triconn_decompose_view::<CE, _>(
                 &mut work_view,
                 ref_weid,
@@ -4248,10 +4534,18 @@ fn build_spqr_tree_filtered_view_impl<
     tree
 }
 
-fn build_parallel_case(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> SpqrTree {
+fn build_parallel_case(
+    graph: &Graph,
+    self_loops: SelfLoopFlags<'_>,
+    track_edge_mapping: bool,
+) -> SpqrTree {
     let m = graph.num_edges();
     let mut edges = Vec::new();
-    let mut edge_to_tree_node = vec![TreeNodeId::INVALID; m];
+    let mut edge_to_tree_node = if track_edge_mapping {
+        vec![TreeNodeId::INVALID; m]
+    } else {
+        Vec::new()
+    };
     let mut min_real: u64 = u64::MAX;
 
     for i in 0..m {
@@ -4275,7 +4569,9 @@ fn build_parallel_case(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> SpqrTree
             twin_tree_node: TreeNodeId::INVALID,
             twin_edge_idx: INVALID,
         });
-        edge_to_tree_node[i] = TreeNodeId(0);
+        if track_edge_mapping {
+            edge_to_tree_node[i] = TreeNodeId(0);
+        }
         if (i as u64) < min_real {
             min_real = i as u64;
         }
@@ -4300,7 +4596,11 @@ fn build_parallel_case(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> SpqrTree
 pub static FAST_CYCLE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FAST_CYCLE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn try_build_simple_cycle(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> Option<SpqrTree> {
+fn try_build_simple_cycle(
+    graph: &Graph,
+    self_loops: SelfLoopFlags<'_>,
+    track_edge_mapping: bool,
+) -> Option<SpqrTree> {
     FAST_CYCLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let n = graph.num_nodes();
     let m = graph.num_edges();
@@ -4383,6 +4683,7 @@ fn try_build_simple_cycle(graph: &Graph, self_loops: SelfLoopFlags<'_>) -> Optio
         n as u64,
         edges,
         node_mapping,
+        track_edge_mapping,
     ))
 }
 
@@ -5005,6 +5306,140 @@ fn invert_permutation<C: I64Column>(values: &mut C) {
     }
 }
 
+fn order_edges_by_source_phi<C: U64Column>(
+    nodes: usize,
+    edges: usize,
+    offsets: &mut C,
+    ordered: &mut C,
+    edge_source: impl Fn(usize) -> Option<usize>,
+    edge_phi: impl Fn(usize) -> u64,
+) -> usize {
+    for edge in 0..edges {
+        if let Some(source) = edge_source(edge) {
+            offsets.set_value(source + 1, offsets.value(source + 1) + 1);
+        }
+    }
+    for source in 0..nodes {
+        offsets.set_value(source + 1, offsets.value(source + 1) + offsets.value(source));
+    }
+    let total = offsets.value(nodes) as usize;
+    ordered.resize_values(total, 0);
+
+    // filling backward keeps edge ids increasing per source, so sorting (phi, id) gives the same order
+    for edge in (0..edges).rev() {
+        if let Some(source) = edge_source(edge) {
+            let position = offsets.value(source + 1) - 1;
+            offsets.set_value(source + 1, position);
+            ordered.set_value(position as usize, edge as u64);
+        }
+    }
+    for source in 1..nodes {
+        offsets.set_value(source, offsets.value(source + 1));
+    }
+    offsets.set_value(nodes, total as u64);
+
+    let mut small = [(0u64, 0u64); 64];
+    let mut scratch = Vec::new();
+    let mut radix_keys = C::with_capacity(0);
+    let mut radix_scratch_keys = C::with_capacity(0);
+    let mut radix_scratch_edges = C::with_capacity(0);
+    for source in 0..nodes {
+        let begin = offsets.value(source) as usize;
+        let end = offsets.value(source + 1) as usize;
+        let len = end - begin;
+        if len < 2 {
+            continue;
+        }
+        if len == 2 {
+            let first = ordered.value(begin);
+            let second = ordered.value(begin + 1);
+            if edge_phi(first as usize) > edge_phi(second as usize) {
+                ordered.set_value(begin, second);
+                ordered.set_value(begin + 1, first);
+            }
+            continue;
+        }
+        if len >= 1 << 14 {
+            radix_keys.resize_values(len, 0);
+            for index in 0..len {
+                radix_keys.set_value(index, edge_phi(ordered.value(begin + index) as usize));
+            }
+            radix_scratch_keys.resize_values(len, 0);
+            radix_scratch_edges.resize_values(len, 0);
+            radix_sort_source_range(
+                ordered,
+                begin,
+                &mut radix_keys,
+                &mut radix_scratch_keys,
+                &mut radix_scratch_edges,
+            );
+            continue;
+        }
+        let pairs = if len <= small.len() {
+            &mut small[..len]
+        } else {
+            scratch.resize(len, (0u64, 0u64));
+            scratch.as_mut_slice()
+        };
+        for (offset, pair) in pairs.iter_mut().enumerate() {
+            let edge = ordered.value(begin + offset);
+            *pair = (edge_phi(edge as usize), edge);
+        }
+        pairs.sort_unstable();
+        for (offset, &(_, edge)) in pairs.iter().enumerate() {
+            ordered.set_value(begin + offset, edge);
+        }
+    }
+    total
+}
+
+fn radix_sort_source_range<C: U64Column>(
+    ordered: &mut C,
+    begin: usize,
+    keys: &mut C,
+    scratch_keys: &mut C,
+    scratch_edges: &mut C,
+) {
+    const RADIX: usize = 1 << 16;
+    let mut counts = [0usize; RADIX];
+    for pass in 0..C::RADIX_PASSES {
+        counts.fill(0);
+        let shift = pass * 16;
+        for index in 0..keys.len() {
+            let key = if pass & 1 == 0 { keys.value(index) } else { scratch_keys.value(index) };
+            counts[((key >> shift) as usize) & (RADIX - 1)] += 1;
+        }
+        let mut next = 0usize;
+        for count in &mut counts {
+            let end = next + *count;
+            *count = next;
+            next = end;
+        }
+        for index in 0..keys.len() {
+            let (key, edge) = if pass & 1 == 0 {
+                (keys.value(index), ordered.value(begin + index))
+            } else {
+                (scratch_keys.value(index), scratch_edges.value(index))
+            };
+            let bucket = ((key >> shift) as usize) & (RADIX - 1);
+            let position = counts[bucket];
+            counts[bucket] += 1;
+            if pass & 1 == 0 {
+                scratch_keys.set_value(position, key);
+                scratch_edges.set_value(position, edge);
+            } else {
+                keys.set_value(position, key);
+                ordered.set_value(begin + position, edge);
+            }
+        }
+    }
+    if C::RADIX_PASSES & 1 != 0 {
+        for index in 0..keys.len() {
+            ordered.set_value(begin + index, scratch_edges.value(index));
+        }
+    }
+}
+
 fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
     graph: &mut G,
     reference_eid: EdgeId,
@@ -5017,47 +5452,74 @@ fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
         && compact_edges
         && triconn_packed_columns_save_enough(graph.num_nodes(), graph.num_edges(), *next_virtual)
     {
-        triconn_decompose_impl::<PackedU40Column, PackedI40Column, Vec<u32>, CE, G>(
+        triconn_decompose_impl::<
+            PackedU40Column,
+            PackedI40Column,
+            CompactRankColumn,
+            Vec<u32>,
+            CE,
+            G,
+        >(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     } else if compact_nodes && compact_edges {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<u32>, CE, G>(
+        triconn_decompose_impl::<Vec<u64>, Vec<i64>, CompactRankColumn, Vec<u32>, CE, G>(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     } else if compact_nodes && triconn_u40_fits(graph.num_nodes(), graph.num_edges(), *next_virtual)
     {
-        triconn_decompose_impl::<PackedU40Column, PackedI40Column, Vec<u32>, CE, G>(
+        triconn_decompose_impl::<
+            PackedU40Column,
+            PackedI40Column,
+            CompactRankColumn,
+            Vec<u32>,
+            CE,
+            G,
+        >(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     } else if triconn_u40_fits(graph.num_nodes(), graph.num_edges(), *next_virtual) {
-        triconn_decompose_impl::<PackedU40Column, PackedI40Column, PackedU40Column, CE, G>(
+        triconn_decompose_impl::<
+            PackedU40Column,
+            PackedI40Column,
+            PackedI40Column,
+            PackedU40Column,
+            CE,
+            G,
+        >(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     } else if compact_nodes {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<u32>, CE, G>(
+        triconn_decompose_impl::<Vec<u64>, Vec<i64>, CompactRankColumn, Vec<u32>, CE, G>(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     } else {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<u64>, CE, G>(
+        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<i64>, Vec<u64>, CE, G>(
             graph,
             reference_eid,
             next_virtual,
             consumed,
+            true,
         )
     }
 }
@@ -5086,6 +5548,7 @@ fn triconn_packed_columns_save_enough(nodes: usize, edges: usize, next_virtual: 
     if !triconn_u40_fits(nodes, edges, next_virtual) {
         return false;
     }
+    // keep this tuned cutoff, because changing it changes the time/space tradeoff for big inputs
     let values = (nodes as u128) * 6 + (edges as u128) * 7;
     values * 3 >= TRICONN_PACKED_MIN_SAVINGS
 }
@@ -5093,6 +5556,7 @@ fn triconn_packed_columns_save_enough(nodes: usize, edges: usize, next_virtual: 
 fn triconn_decompose_impl<
     C: U64Column,
     S: I64Column,
+    R: I64Column,
     V: VirtualValueColumn,
     CE: ComponentEdges,
     G: GraphAccess,
@@ -5101,6 +5565,7 @@ fn triconn_decompose_impl<
     reference_eid: EdgeId,
     next_virtual: &mut u64,
     consumed: &[bool],
+    use_edge_ids_as_slots: bool,
 ) -> Vec<SplitComponent<CE>> {
     let n = graph.num_nodes();
     let m = graph.num_edges();
@@ -5109,9 +5574,12 @@ fn triconn_decompose_impl<
     let mut virtual_src = V::virtual_with_capacity(0);
     let mut virtual_dst = V::virtual_with_capacity(0);
     let mut virtual_orig = C::with_capacity(0);
-    let mut me_etype = vec![0u8; m];
-    let mut me_start: Vec<bool> = Vec::with_capacity(m);
-    let mut me_reversed: Vec<bool> = Vec::with_capacity(m);
+    // The edge type uses the low two bits, and path start and direction share the same byte,
+    // so one flag column is enough
+    const EDGE_TYPE: u8 = 3;
+    const EDGE_START: u8 = 1 << 2;
+    const EDGE_REVERSED: u8 = 1 << 3;
+    let mut me_flags = vec![0u8; m];
     let mut virtual_adj_v = V::virtual_with_capacity(0);
     let mut me_adj_p = C::with_capacity(m);
     let mut me_hi_slot = C::with_capacity(m);
@@ -5121,7 +5589,7 @@ fn triconn_decompose_impl<
             let edge_index = $edge as usize;
             if edge_index < m {
                 let first = edge_index * 2;
-                if me_reversed[edge_index] {
+                if me_flags[edge_index] & EDGE_REVERSED != 0 {
                     graph.targets.get(first).0
                 } else {
                     graph.targets.get(first + 1).0
@@ -5136,7 +5604,7 @@ fn triconn_decompose_impl<
             let edge_index = $edge as usize;
             if edge_index < m {
                 let first = edge_index * 2;
-                if me_reversed[edge_index] {
+                if me_flags[edge_index] & EDGE_REVERSED != 0 {
                     graph.targets.get(first + 1).0
                 } else {
                     graph.targets.get(first).0
@@ -5169,33 +5637,31 @@ fn triconn_decompose_impl<
 
     macro_rules! new_edge {
         ($src:expr, $dst:expr, $orig:expr, $et:expr) => {{
-            let i = me_etype.len() as u64;
+            let i = me_flags.len() as u64;
             debug_assert!(i as usize >= m);
             virtual_src.push_virtual_value($src);
             virtual_dst.push_virtual_value($dst);
             virtual_orig.push_value($orig);
             virtual_adj_v.push_virtual_value(INVALID);
-            me_etype.push($et);
-            me_start.push(false);
+            me_flags.push($et);
             me_adj_p.push_value(INVALID);
             me_hi_slot.push_value(INVALID);
             i
         }};
     }
 
-    let mut al_edge = C::with_capacity(m);
     let mut al_next = C::with_capacity(m);
     let mut al_prev = C::with_capacity(m);
-    let mut hp_values = S::with_capacity(m);
+    let mut hp_values = R::with_capacity(m);
     let mut hp_next = C::with_capacity(m);
     let mut hp_deleted: Vec<bool> = Vec::with_capacity(m);
 
     let mut degree = CountColumn::zeros(n);
     let mut tree_arc = C::filled(n, INVALID);
-    let mut newnum = S::filled(n, 0);
-    let mut lp1 = S::filled(n, 0);
-    let mut lp2 = S::filled(n, 0);
-    let mut nd_arr = S::filled(n, 1);
+    let mut newnum = R::filled(n, 0);
+    let mut lp1 = R::filled(n, 0);
+    let mut lp2 = R::filled(n, 0);
+    let mut nd_arr = R::filled(n, 1);
 
     for v in 0..n {
         degree.set_value(v, graph.degree(NodeId(v as u64)) as i64);
@@ -5211,11 +5677,9 @@ fn triconn_decompose_impl<
     let mut number = S::filled(n, 0);
     {
         let mut nc = 0i64;
-        let mut seen = vec![false; m];
         for i in 0..consumed.len().min(m) {
             if consumed[i] {
-                seen[i] = true;
-                me_etype[i] = 3;
+                me_flags[i] = 3;
             }
         }
         let s0 = 0u64;
@@ -5258,12 +5722,12 @@ fn triconn_decompose_impl<
             fr.he = graph.next.get(he_index as usize);
             let w = graph.targets.get(he_index as usize).0;
             let ei = (he_index / 2) as usize;
-            if seen[ei] {
+            // zero means not yet visited or excluded
+            if me_flags[ei] != 0 {
                 continue;
             }
-            seen[ei] = true;
             if number.value(w as usize) == 0 {
-                me_etype[ei] = 1;
+                me_flags[ei] = 1;
                 nc += 1;
                 number.set_value(w as usize, nc);
                 lp1.set_value(w as usize, nc);
@@ -5274,7 +5738,7 @@ fn triconn_decompose_impl<
                     he: graph.heads.get(w as usize),
                 });
             } else {
-                me_etype[ei] = 2;
+                me_flags[ei] = 2;
                 let nw = number.value(w as usize);
                 match nw.cmp(&lp1.value(v as usize)) {
                     std::cmp::Ordering::Less => {
@@ -5291,22 +5755,22 @@ fn triconn_decompose_impl<
         assert!(nc as usize == n, "not connected: {} / {}", nc, n);
     }
 
-    me_start.resize(m, false);
-    me_reversed.resize(m, false);
     for i in 0..m {
         let e = graph.edge(EdgeId(i as u64));
         let up = number.value(e.dst.idx()) > number.value(e.src.idx());
-        me_reversed[i] = (up && me_etype[i] == 2) || (!up && me_etype[i] == 1);
+        if (up && me_flags[i] == 2) || (!up && me_flags[i] == 1) {
+            me_flags[i] |= EDGE_REVERSED;
+        }
     }
     graph.release_adjacency();
 
     let maxb = 3 * n as i64 + 2;
     let mut oadj_offsets = C::filled(n + 1, 0);
-    let phi_for = |i: usize| -> Option<usize> {
-        let etype = me_etype[i];
-        if etype == 0 || etype == 3 {
-            return None;
-        }
+    let edge_source = |i: usize| {
+        matches!(me_flags[i] & EDGE_TYPE, 1 | 2).then(|| me_src!(i) as usize)
+    };
+    let edge_phi = |i: usize| {
+        let etype = me_flags[i] & EDGE_TYPE;
         let w = me_dst!(i) as usize;
         let source = me_src!(i) as usize;
         let phi = if etype == 2 {
@@ -5316,57 +5780,24 @@ fn triconn_decompose_impl<
         } else {
             3 * lp1.value(w) + 2
         };
-        (phi >= 1 && phi <= maxb).then_some(phi as usize)
+        // ranks are 1..=n after both DFS passes, so every key is in range
+        debug_assert!(phi >= 1 && phi <= maxb);
+        phi as u64
     };
+    let total_edges = order_edges_by_source_phi(n, m, &mut oadj_offsets, &mut al_prev, edge_source, edge_phi);
 
-    me_adj_p.clear_values();
+    // use edge ids as slots only when every input edge is in the adjacency, else keep the map
+    let explicit_slot_base = if use_edge_ids_as_slots && total_edges == m {
+        m
+    } else {
+        0
+    };
+    if explicit_slot_base == 0 {
+        me_adj_p.clear_values();
+        me_adj_p.resize_values(me_flags.len(), INVALID);
+    }
     me_hi_slot.clear_values();
-    for i in 0..m {
-        if let Some(phi) = phi_for(i) {
-            me_adj_p.push_value(phi as u64);
-            me_hi_slot.push_value(i as u64);
-            oadj_offsets.set_value(
-                me_src!(i) as usize + 1,
-                oadj_offsets.value(me_src!(i) as usize + 1) + 1,
-            );
-        }
-    }
-
-    let total_edges = me_adj_p.len();
-
-    for i in 0..n {
-        oadj_offsets.set_value(i + 1, oadj_offsets.value(i + 1) + oadj_offsets.value(i));
-    }
-
-    al_prev.resize_values(total_edges, 0);
-    al_next.resize_values(total_edges, 0);
-    radix_sort_u64_pairs(&mut me_adj_p, &mut me_hi_slot, &mut al_prev, &mut al_next);
-
-    let mut end = total_edges;
-    while end != 0 {
-        let phi = me_adj_p.value(end - 1);
-        let mut start = end - 1;
-        while start != 0 && me_adj_p.value(start - 1) == phi {
-            start -= 1;
-        }
-        for idx in (start..end).rev() {
-            let ei = me_hi_slot.value(idx);
-            let src = me_src!(ei) as usize;
-            let offset = oadj_offsets.value(src + 1) - 1;
-            oadj_offsets.set_value(src + 1, offset);
-            al_prev.set_value(offset as usize, ei);
-        }
-        end = start;
-    }
-    for i in 1..n {
-        oadj_offsets.set_value(i, oadj_offsets.value(i + 1));
-    }
-    oadj_offsets.set_value(n, total_edges as u64);
-
-    me_adj_p.clear_values();
-    me_adj_p.resize_values(me_etype.len(), INVALID);
-    me_hi_slot.clear_values();
-    me_hi_slot.resize_values(me_etype.len(), INVALID);
+    me_hi_slot.resize_values(me_flags.len(), INVALID);
     al_next.clear_values();
 
     let mut hp_head = C::filled(n, INVALID);
@@ -5402,9 +5833,9 @@ fn triconn_decompose_impl<
             let w = me_dst!(ei);
             if np {
                 np = false;
-                me_start[ei] = true;
+                me_flags[ei] |= EDGE_START;
             }
-            if me_etype[ei] == 1 {
+            if me_flags[ei] & EDGE_TYPE == 1 {
                 fr.pend = true;
                 newnum.set_value(w as usize, nc - nd_arr.value(w as usize) + 1);
                 pfs.push(PF {
@@ -5459,27 +5890,57 @@ fn triconn_decompose_impl<
         number.set_value(newnum.value(v) as usize - 1, v as i64);
     }
     let mut ah_head = C::filled(n, INVALID);
-    for v in 0..n {
-        let begin = oadj_offsets.value(v) as usize;
-        let end = oadj_offsets.value(v + 1) as usize;
-        ah_count.push_value((end - begin) as i64);
-        let mut tail = INVALID;
-        for idx in begin..end {
-            let ei = al_prev.value(idx);
-            let slot = al_edge.len() as u64;
-            al_edge.push_value(ei);
-            al_next.push_value(INVALID);
-            al_prev.set_value(idx, tail);
-            if tail != INVALID {
-                al_next.set_value(tail as usize, slot);
-            } else {
-                ah_head.set_value(v, slot);
+    let mut al_edge;
+    if explicit_slot_base != 0 {
+        // allocate the back links only after the second DFS. The ordered edges become the slot contents
+        let mut ordered_edges = std::mem::replace(&mut al_prev, me_adj_p);
+        me_adj_p = C::with_capacity(0);
+        al_prev.resize_values(m, INVALID);
+        al_next.resize_values(m, INVALID);
+        for v in 0..n {
+            let begin = oadj_offsets.value(v) as usize;
+            let end = oadj_offsets.value(v + 1) as usize;
+            ah_count.push_value((end - begin) as i64);
+            let mut tail = INVALID;
+            for index in begin..end {
+                let slot = ordered_edges.value(index);
+                al_prev.set_value(slot as usize, tail);
+                if tail != INVALID {
+                    al_next.set_value(tail as usize, slot);
+                } else {
+                    ah_head.set_value(v, slot);
+                }
+                tail = slot;
             }
-            tail = slot;
-            if ei >= m as u64 {
-                virtual_adj_v.set_virtual_value(ei as usize - m, v as u64);
+        }
+        for slot in 0..m {
+            ordered_edges.set_value(slot, slot as u64);
+        }
+        al_edge = ordered_edges;
+    } else {
+        al_edge = C::with_capacity(m);
+        for v in 0..n {
+            let begin = oadj_offsets.value(v) as usize;
+            let end = oadj_offsets.value(v + 1) as usize;
+            ah_count.push_value((end - begin) as i64);
+            let mut tail = INVALID;
+            for idx in begin..end {
+                let ei = al_prev.value(idx);
+                let slot = al_edge.len() as u64;
+                al_edge.push_value(ei);
+                al_next.push_value(INVALID);
+                al_prev.set_value(idx, tail);
+                if tail != INVALID {
+                    al_next.set_value(tail as usize, slot);
+                } else {
+                    ah_head.set_value(v, slot);
+                }
+                tail = slot;
+                if ei >= m as u64 {
+                    virtual_adj_v.set_virtual_value(ei as usize - m, v as u64);
+                }
+                me_adj_p.set_value(ei as usize, slot);
             }
-            me_adj_p.set_value(ei as usize, slot);
         }
     }
     drop(oadj_offsets);
@@ -5530,9 +5991,19 @@ fn triconn_decompose_impl<
         }};
     }
 
+    macro_rules! adjacency_slot {
+        ($eid:expr) => {{
+            let index = ($eid) as usize;
+            if index < explicit_slot_base {
+                index as u64
+            } else {
+                me_adj_p.value(index - explicit_slot_base)
+            }
+        }};
+    }
     macro_rules! del_adj {
         ($ei:expr) => {
-            let __s = me_adj_p.value($ei as usize);
+            let __s = adjacency_slot!($ei);
             if __s != INVALID {
                 let __v = adj_v!($ei) as usize;
                 let __prev = al_prev.value(__s as usize);
@@ -5575,11 +6046,13 @@ fn triconn_decompose_impl<
         };
     }
     macro_rules! replace_adj {
-        ($v:expr, $slot:expr, $new_ei:expr) => {
-            al_edge.set_value($slot as usize, $new_ei);
-            virtual_adj_v.set_virtual_value($new_ei as usize - m, $v);
-            me_adj_p.set_value($new_ei as usize, $slot);
-        };
+        ($v:expr, $slot:expr, $new_ei:expr) => {{
+            let slot = $slot;
+            let edge = $new_ei;
+            al_edge.set_value(slot as usize, edge);
+            virtual_adj_v.set_virtual_value(edge as usize - m, $v);
+            me_adj_p.set_value(edge as usize - explicit_slot_base, slot);
+        }};
     }
     macro_rules! se {
         ($ei:expr) => {
@@ -5593,10 +6066,9 @@ fn triconn_decompose_impl<
 
     let tsz = 2 * (m + n) + 2;
     let initial_stack = tsz.min(1 << 20);
-    let packed_stack = n as u64 > u32::MAX as u64 && n as u64 <= STACK_PACKED_MAX;
-    let mut th = StackValues::new(initial_stack, packed_stack);
-    let mut ta = StackValues::new(initial_stack, packed_stack);
-    let mut tb = StackValues::new(initial_stack, packed_stack);
+    let mut th = StackValues::new(initial_stack, n as u64);
+    let mut ta = StackValues::new(initial_stack, n as u64);
+    let mut tb = StackValues::new(initial_stack, n as u64);
     let mut top: usize = 0;
     ta.set(0, -1);
 
@@ -5636,11 +6108,11 @@ fn triconn_decompose_impl<
     while !cs.is_empty() {
         let idx = cs.len() - 1;
 
-        if !cs[idx].after && me_etype[cs[idx].ei as usize] == 1 {
+        if !cs[idx].after && me_flags[cs[idx].ei as usize] & EDGE_TYPE == 1 {
             let ei = cs[idx].ei;
             let w = me_dst!(ei);
             let vn = newnum.value(cs[idx].v as usize);
-            if me_start[ei as usize] {
+            if me_flags[ei as usize] & EDGE_START != 0 {
                 if ta.get(top) > lp1.value(w as usize) {
                     let mut y = 0i64;
                     let mut bv;
@@ -5763,7 +6235,7 @@ fn triconn_decompose_impl<
                         degree.add_value(x as usize, 1);
                         degree.add_value(v as usize, 1);
                         tree_arc.set_value(x as usize, cur_virt);
-                        me_etype[cur_virt as usize] = 1;
+                        me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
                         w = x;
                         wn = newnum.value(w as usize);
                     } else {
@@ -5783,7 +6255,7 @@ fn triconn_decompose_impl<
                                 eab = Some(eab2);
                             } else {
                                 let eh = estack.pop_value().unwrap();
-                                if !(adj_v!(eh) == v && me_adj_p.value(eh as usize) == itp) {
+                                if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
                                     del_adj!(eh);
                                     del_high!(eh);
                                 }
@@ -5838,7 +6310,7 @@ fn triconn_decompose_impl<
                         degree.add_value(x as usize, 1);
                         degree.add_value(v as usize, 1);
                         tree_arc.set_value(x as usize, cur_virt);
-                        me_etype[cur_virt as usize] = 1;
+                        me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
                         w = x;
                         wn = newnum.value(w as usize);
                     }
@@ -5884,7 +6356,7 @@ fn triconn_decompose_impl<
 
                 if (xx == vn && yy == l1) || (yy == vn && xx == l1) {
                     if let Some(eh) = estack.pop_value() {
-                        if !(adj_v!(eh) == v && me_adj_p.value(eh as usize) == itp) {
+                        if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
                             del_adj!(eh);
                         }
                         let vid2 = next_virtual_id(next_virtual);
@@ -5910,7 +6382,7 @@ fn triconn_decompose_impl<
                         degree.add_value(v as usize, -1);
                         degree.add_value(pl as usize, -1);
                         ev = nv2;
-                        me_etype[nv2 as usize] = 1;
+                        me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
                     }
                 }
 
@@ -5950,14 +6422,14 @@ fn triconn_decompose_impl<
                         v,
                     ));
                     tree_arc.set_value(v as usize, nv2);
-                    me_etype[nv2 as usize] = 1;
+                    me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
                     if adj_v!(tav) != INVALID {
-                        replace_adj!(adj_v!(tav), me_adj_p.value(tav as usize), nv2);
+                        replace_adj!(adj_v!(tav), adjacency_slot!(tav), nv2);
                     }
                 }
             }
 
-            if me_start[tei as usize] {
+            if me_flags[tei as usize] & EDGE_START != 0 {
                 while ta.get(top) != -1 {
                     top -= 1;
                 }
@@ -5973,7 +6445,7 @@ fn triconn_decompose_impl<
             let ei = cs[idx].ei;
             let vn = newnum.value(cs[idx].v as usize);
             let wn = newnum.value(me_dst!(ei) as usize);
-            if me_start[ei as usize] {
+            if me_flags[ei as usize] & EDGE_START != 0 {
                 if ta.get(top) > wn {
                     let mut y = 0i64;
                     let mut bv;
@@ -6015,8 +6487,6 @@ fn triconn_decompose_impl<
     drop(tb);
 
     drop(virtual_adj_v);
-    drop(me_etype);
-    drop(me_start);
     drop(me_adj_p);
     drop(me_hi_slot);
     drop(al_edge);
@@ -6241,9 +6711,9 @@ fn split_internal_parallels<CE: ComponentEdges>(
 
     let mut vertices = [0u64; 3];
     let mut vertex_count = 0usize;
-    let mut fits_u40 = true;
+    let mut max_endpoint = 0u64;
     comp.edges.for_each(|e| {
-        fits_u40 &= PackedStackEdge::fits(e);
+        max_endpoint = max_endpoint.max(e.src).max(e.dst);
         for vertex in [e.src, e.dst] {
             if vertex_count < vertices.len() && !vertices[..vertex_count].contains(&vertex) {
                 vertices[vertex_count] = vertex;
@@ -6255,10 +6725,21 @@ fn split_internal_parallels<CE: ComponentEdges>(
         return vec![comp];
     }
 
-    if fits_u40 && (comp.edges.len() as u64) < U40_MAX {
-        split_internal_parallels_sorted::<PackedU40Column, CE>(comp, next_virtual)
+    let endpoint_passes = endpoint_radix_passes(max_endpoint);
+    if (comp.edges.len() as u64) < U40_MAX {
+        split_internal_parallels_sorted::<PackedU40Column, CE>(comp, next_virtual, endpoint_passes)
     } else {
-        split_internal_parallels_sorted::<Vec<u64>, CE>(comp, next_virtual)
+        split_internal_parallels_sorted::<Vec<u64>, CE>(comp, next_virtual, endpoint_passes)
+    }
+}
+
+fn endpoint_radix_passes(max_endpoint: u64) -> usize {
+    if max_endpoint <= u32::MAX as u64 {
+        2
+    } else if max_endpoint <= U40_MAX {
+        3
+    } else {
+        4
     }
 }
 
@@ -6304,10 +6785,12 @@ fn radix_sort_component_indices<C: U64Column, CE: ComponentEdges>(
     comp: &SplitComponent<CE>,
     order: &mut C,
     scratch: &mut C,
+    endpoint_passes: usize,
 ) {
+    debug_assert!((2..=4).contains(&endpoint_passes));
     let mut in_order = true;
     for use_max_endpoint in [true, false] {
-        for pass in 0..C::RADIX_PASSES {
+        for pass in 0..endpoint_passes {
             let shift = (pass * 16) as u32;
             if in_order {
                 radix_pass_component_indices(comp, order, scratch, shift, use_max_endpoint);
@@ -6323,6 +6806,7 @@ fn radix_sort_component_indices<C: U64Column, CE: ComponentEdges>(
 fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
     comp: SplitComponent<CE>,
     next_virtual: &mut u64,
+    endpoint_passes: usize,
 ) -> Vec<SplitComponent<CE>> {
     let edge_count = comp.edges.len();
     let mut order = C::filled(edge_count, 0);
@@ -6330,7 +6814,7 @@ fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
     for index in 0..edge_count {
         order.set_value(index, index as u64);
     }
-    radix_sort_component_indices(&comp, &mut order, &mut scratch);
+    radix_sort_component_indices(&comp, &mut order, &mut scratch, endpoint_passes);
 
     let mut pos = 0usize;
     let mut has_parallel = false;
@@ -6679,17 +7163,7 @@ fn merge_same_type_components<CE: ComponentEdges>(
     let (ctype, max_virtual_eid) = classify_components_parallel(comps, node_count, m);
 
     let Some(max_virtual_eid) = max_virtual_eid else {
-        let mut new_comps = Vec::with_capacity(comps.len());
-        let mut new_types = Vec::with_capacity(comps.len());
-        for (mut comp, ty) in std::mem::take(comps).into_iter().zip(ctype) {
-            if !comp.edges.is_empty() {
-                comp.edges.compact();
-                new_comps.push(comp);
-                new_types.push(ty);
-            }
-        }
-        *comps = new_comps;
-        return new_types;
+        return compact_components_in_place(comps, ctype);
     };
 
     let virtual_count = (max_virtual_eid as usize) - m + 1;
@@ -6803,16 +7277,34 @@ fn merge_same_type_components_impl<C: U64Column, CE: ComponentEdges>(
     drop(comp1);
     drop(comp2);
     drop(visited);
-    let mut new_comps = Vec::with_capacity(comps.len());
+    compact_components_in_place(comps, ctype)
+}
+
+fn compact_components_in_place<CE: ComponentEdges>(
+    comps: &mut Vec<SplitComponent<CE>>,
+    ctype: Vec<SpqrNodeType>,
+) -> Vec<SpqrNodeType> {
+    debug_assert_eq!(comps.len(), ctype.len());
     let mut new_types = Vec::with_capacity(comps.len());
-    for (mut comp, ty) in std::mem::take(comps).into_iter().zip(ctype) {
-        if !comp.edges.is_empty() {
-            comp.edges.compact();
-            new_comps.push(comp);
-            new_types.push(ty);
+    let mut types = ctype.into_iter();
+    // keep the same buffer, because a new full copy would cost tens of GiB on huge inputs
+    comps.retain_mut(|comp| {
+        let ty = types.next().expect("missing SPQR component type");
+        if comp.edges.is_empty() {
+            return false;
         }
+        comp.edges.compact();
+        new_types.push(ty);
+        true
+    });
+    let capacity = comps.capacity();
+    let excess_bytes = capacity
+        .saturating_sub(comps.len())
+        .saturating_mul(std::mem::size_of::<SplitComponent<CE>>());
+    // free a mostly empty tail before building the final tree. Normal cases keep the buffer
+    if comps.len() <= capacity / 2 && excess_bytes >= 256 << 20 {
+        comps.shrink_to_fit();
     }
-    *comps = new_comps;
     new_types
 }
 
@@ -6828,7 +7320,7 @@ fn assemble_spqr_tree<CE: ComponentEdges>(
         || components.len() as u64 >= U40_MAX
     {
         if track_edge_mapping {
-            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, true, CE>(
+            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
                 node_count,
                 edge_count,
                 components,
@@ -6837,7 +7329,7 @@ fn assemble_spqr_tree<CE: ComponentEdges>(
             )
             .into_tree()
         } else {
-            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, CE>(
+            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
                 node_count,
                 edge_count,
                 components,
@@ -6847,7 +7339,7 @@ fn assemble_spqr_tree<CE: ComponentEdges>(
             .into_tree()
         }
     } else if track_edge_mapping {
-        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, true, CE>(
+        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
             node_count,
             edge_count,
             components,
@@ -6856,7 +7348,7 @@ fn assemble_spqr_tree<CE: ComponentEdges>(
         )
         .into_tree()
     } else {
-        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, false, CE>(
+        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
             node_count,
             edge_count,
             components,
@@ -6901,7 +7393,7 @@ fn assemble_spqr_payload_tree<CE: ComponentEdges>(
         && compact_payload_saves_enough(edge_count, skeleton_edges, next_virtual)
         && next_virtual < U40_MAX
     {
-        assemble_spqr_tree_impl::<PackedU40Column, PackedSkeletonEdges, PackedU40Column, false, CE>(
+        assemble_spqr_tree_impl::<PackedU40Column, PackedSkeletonEdges, PackedU40Column, false, false, CE>(
             node_count,
             edge_count,
             components,
@@ -6910,7 +7402,7 @@ fn assemble_spqr_payload_tree<CE: ComponentEdges>(
         )
         .into_payload_tree()
     } else {
-        assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, CE>(
+        assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, false, CE>(
             node_count,
             edge_count,
             components,
@@ -6922,26 +7414,47 @@ fn assemble_spqr_payload_tree<CE: ComponentEdges>(
 }
 
 #[inline(always)]
-fn local_node<C: U64Column, M: NodeMappingStorage>(
+fn local_node<C: U64Column, M: NodeMappingStorage, const ABSOLUTE: bool>(
     node: u64,
-    seen: &mut [u32],
     local: &mut C,
-    stamp: u32,
+    mapping_start: usize,
     mapping: &mut M,
     node_count: &mut u64,
 ) -> u64 {
     let index = node as usize;
-    if index < seen.len() && seen[index] == stamp {
-        return local.value(index);
+    if index < local.len() {
+        let candidate = local.value(index);
+        if ABSOLUTE {
+            // positions are stored plus one, so zero means fresh, and they also mark the current component
+            if candidate > mapping_start as u64 {
+                return candidate - mapping_start as u64 - 1;
+            }
+        } else {
+            // Keep relative indices when the full mapping may not fit. The inverse map catches stale entries
+            if candidate < *node_count
+                && mapping.node(mapping_start + candidate as usize) == NodeId(node)
+            {
+                return candidate;
+            }
+        }
     }
     let result = *node_count;
     *node_count += 1;
-    if index < seen.len() {
-        seen[index] = stamp;
-        local.set_value(index, result);
+    if index < local.len() {
+        let cached = if ABSOLUTE {
+            mapping_start as u64 + result + 1
+        } else {
+            result
+        };
+        local.set_value(index, cached);
     }
     mapping.push_node(NodeId(node));
     result
+}
+
+fn absolute_mapping_indices_fit<C: U64Column>(edges: usize, components: usize) -> bool {
+    // each component adds two poles plus two endpoints per edge
+    2 * (edges as u128 + components as u128) < C::VALUE_LIMIT as u128
 }
 
 fn peel_component_tree<C: U64Column>(
@@ -7049,6 +7562,7 @@ fn assemble_spqr_tree_impl<
     E: SkeletonEdgeStorage,
     M: NodeMappingStorage,
     const TRACK_EDGE_MAPPING: bool,
+    const TRACK_MIN_REAL: bool,
     CE: ComponentEdges,
 >(
     node_count: usize,
@@ -7066,78 +7580,80 @@ fn assemble_spqr_tree_impl<
             total.checked_add(component.edges.len())
         })
         .expect("too many SPQR skeleton edges");
-    let mut builder =
-        SpqrTreeBuilder::<E, M, TRACK_EDGE_MAPPING>::new(m, components.len(), skeleton_edges);
+    let mut builder = SpqrTreeBuilder::<E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL>::new(
+        m,
+        components.len(),
+        skeleton_edges,
+    );
     assert_eq!(component_types.len(), components.len());
-    let mut dense_seen = vec![0u32; node_count];
-    let mut dense_local = C::filled(node_count, 0);
-    let mut dense_stamp = 1u32;
+    let absolute = absolute_mapping_indices_fit::<C>(skeleton_edges, components.len());
+    macro_rules! append_components {
+        ($absolute:literal) => {{
+            let mut dense_local = C::filled(node_count, 0);
 
-    for (comp, nt) in components.into_iter().zip(component_types) {
-        let mut component_nodes = 0;
-        local_node(
-            comp.pole_a,
-            &mut dense_seen,
-            &mut dense_local,
-            dense_stamp,
-            &mut builder.node_mapping,
-            &mut component_nodes,
-        );
-        local_node(
-            comp.pole_b,
-            &mut dense_seen,
-            &mut dense_local,
-            dense_stamp,
-            &mut builder.node_mapping,
-            &mut component_nodes,
-        );
-        let tid = builder.begin_node(nt);
-        comp.edges.for_each(|edge| {
-            let ls_val = local_node(
-                edge.src,
-                &mut dense_seen,
-                &mut dense_local,
-                dense_stamp,
-                &mut builder.node_mapping,
-                &mut component_nodes,
-            );
-            let ld_val = local_node(
-                edge.dst,
-                &mut dense_seen,
-                &mut dense_local,
-                dense_stamp,
-                &mut builder.node_mapping,
-                &mut component_nodes,
-            );
-            let ls = NodeId(ls_val);
-            let ld = NodeId(ld_val);
-            let is_real = (edge.eid as usize) < m;
-            builder.push_edge(
-                tid,
-                SkeletonEdge {
-                    src: ls,
-                    dst: ld,
-                    real_edge: if is_real {
-                        EdgeId(edge.eid)
-                    } else {
-                        EdgeId::INVALID
-                    },
-                    virtual_id: if is_real { INVALID } else { edge.eid },
-                    twin_tree_node: TreeNodeId::INVALID,
-                    twin_edge_idx: INVALID,
-                },
-            );
-        });
-        builder.finish_node(tid, component_nodes);
-        dense_stamp = dense_stamp.wrapping_add(1);
-        if dense_stamp == 0 {
-            dense_seen.fill(0);
-            dense_stamp = 1;
-        }
+            for (comp, nt) in components.into_iter().zip(component_types) {
+                let mut component_nodes = 0;
+                let mapping_start = builder.node_mapping.node_count();
+                local_node::<C, M, $absolute>(
+                    comp.pole_a,
+                    &mut dense_local,
+                    mapping_start,
+                    &mut builder.node_mapping,
+                    &mut component_nodes,
+                );
+                local_node::<C, M, $absolute>(
+                    comp.pole_b,
+                    &mut dense_local,
+                    mapping_start,
+                    &mut builder.node_mapping,
+                    &mut component_nodes,
+                );
+                let tid = builder.begin_node(nt);
+                comp.edges.for_each(|edge| {
+                    let ls_val = local_node::<C, M, $absolute>(
+                        edge.src,
+                        &mut dense_local,
+                        mapping_start,
+                        &mut builder.node_mapping,
+                        &mut component_nodes,
+                    );
+                    let ld_val = local_node::<C, M, $absolute>(
+                        edge.dst,
+                        &mut dense_local,
+                        mapping_start,
+                        &mut builder.node_mapping,
+                        &mut component_nodes,
+                    );
+                    let ls = NodeId(ls_val);
+                    let ld = NodeId(ld_val);
+                    let is_real = (edge.eid as usize) < m;
+                    builder.push_edge(
+                        tid,
+                        SkeletonEdge {
+                            src: ls,
+                            dst: ld,
+                            real_edge: if is_real {
+                                EdgeId(edge.eid)
+                            } else {
+                                EdgeId::INVALID
+                            },
+                            virtual_id: if is_real { INVALID } else { edge.eid },
+                            twin_tree_node: TreeNodeId::INVALID,
+                            twin_edge_idx: INVALID,
+                        },
+                    );
+                });
+                builder.finish_node(tid, component_nodes);
+            }
+
+            drop(dense_local);
+        }};
     }
-
-    drop(dense_local);
-    drop(dense_seen);
+    if absolute {
+        append_components!(true);
+    } else {
+        append_components!(false);
+    }
 
     let num_nodes = builder.num_nodes();
     if num_nodes == 0 {
@@ -7304,6 +7820,68 @@ fn mix64(state: u64, x: u64) -> u64 {
     h
 }
 
+/// Rotates big skeleton records by swapping whole blocks, and a short rest uses memmove.
+fn rotate_skeleton_edges_left(mut edges: &mut [SkeletonEdge], mut mid: usize) {
+    const SCRATCH_EDGES: usize = 64 * 1024 / std::mem::size_of::<SkeletonEdge>();
+    debug_assert!(mid <= edges.len());
+    while mid != 0 && mid != edges.len() {
+        let right = edges.len() - mid;
+        if mid.min(right) <= SCRATCH_EDGES {
+            if mid <= right {
+                let saved = edges[..mid].to_vec();
+                edges.copy_within(mid.., 0);
+                edges[right..].copy_from_slice(&saved);
+            } else {
+                let saved = edges[mid..].to_vec();
+                edges.copy_within(..mid, right);
+                edges[..right].copy_from_slice(&saved);
+            }
+            return;
+        }
+        let (left_edges, right_edges) = edges.split_at_mut(mid);
+        if mid <= right {
+            left_edges.swap_with_slice(&mut right_edges[..mid]);
+            // the first `mid` records are done, so rotate the rest
+            edges = &mut edges[mid..];
+        } else {
+            left_edges[mid - right..].swap_with_slice(right_edges);
+            // the last `right` records are done. Rotate the rest
+            edges = &mut edges[..mid];
+            mid -= right;
+        }
+    }
+}
+
+fn swap_skeleton_csr_first_with(edges: &mut [SkeletonEdge], offsets: &mut [u64], root: usize) {
+    let first_len = offsets[1] as usize;
+    let root_start = offsets[root] as usize;
+    let root_end = offsets[root + 1] as usize;
+    let root_len = root_end - root_start;
+    if first_len == root_len {
+        crate::swap_csr_first_with(edges, offsets, root);
+        return;
+    }
+
+    let common = first_len.min(root_len);
+    let (before_root, root_and_after) = edges.split_at_mut(root_start);
+    before_root[..common].swap_with_slice(&mut root_and_after[..common]);
+    let remaining = &mut edges[common..root_end];
+    if first_len < root_len {
+        let shift = root_len - first_len;
+        let mid = remaining.len() - shift;
+        rotate_skeleton_edges_left(remaining, mid);
+        for offset in &mut offsets[1..=root] {
+            *offset += shift as u64;
+        }
+    } else {
+        let shift = first_len - root_len;
+        rotate_skeleton_edges_left(remaining, shift);
+        for offset in &mut offsets[1..=root] {
+            *offset -= shift as u64;
+        }
+    }
+}
+
 impl SpqrTree {
     pub fn canonicalize_skeleton_node_order(&mut self) {
         let n = self.len();
@@ -7363,50 +7941,9 @@ impl SpqrTree {
             self.min_real_per_node.swap(0, r);
         }
 
-        let mut new_nm_offsets = vec![0u64; n + 1];
-        let mut new_nm: Vec<NodeId> = Vec::with_capacity(self.node_mapping.len());
-        let perm = |i: usize| -> usize {
-            if i == 0 {
-                r
-            } else if i == r {
-                0
-            } else {
-                i
-            }
-        };
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.node_mapping_offsets[src_i] as usize;
-            let e = self.node_mapping_offsets[src_i + 1] as usize;
-            new_nm.extend_from_slice(&self.node_mapping[s..e]);
-            new_nm_offsets[i + 1] = new_nm.len() as u64;
-        }
-        self.node_mapping_offsets = new_nm_offsets;
-        self.node_mapping = new_nm;
-
-        let mut new_sk_offsets = vec![0u64; n + 1];
-        let mut new_sk: Vec<SkeletonEdge> = Vec::with_capacity(self.skeleton_edges.len());
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.skeleton_offsets[src_i] as usize;
-            let e = self.skeleton_offsets[src_i + 1] as usize;
-            new_sk.extend_from_slice(&self.skeleton_edges[s..e]);
-            new_sk_offsets[i + 1] = new_sk.len() as u64;
-        }
-        self.skeleton_offsets = new_sk_offsets;
-        self.skeleton_edges = new_sk;
-
-        let mut new_ch_offsets = vec![0u64; n + 1];
-        let mut new_ch: Vec<TreeNodeId> = Vec::with_capacity(self.children.len());
-        for i in 0..n {
-            let src_i = perm(i);
-            let s = self.children_offsets[src_i] as usize;
-            let e = self.children_offsets[src_i + 1] as usize;
-            new_ch.extend_from_slice(&self.children[s..e]);
-            new_ch_offsets[i + 1] = new_ch.len() as u64;
-        }
-        self.children_offsets = new_ch_offsets;
-        self.children = new_ch;
+        crate::swap_csr_first_with(&mut self.node_mapping, &mut self.node_mapping_offsets, r);
+        swap_skeleton_csr_first_with(&mut self.skeleton_edges, &mut self.skeleton_offsets, r);
+        crate::swap_csr_first_with(&mut self.children, &mut self.children_offsets, r);
 
         self.node_parents.swap(0, r);
         for p in &mut self.node_parents {
@@ -8177,6 +8714,114 @@ impl fmt::Display for SpqrTree {
 mod stack_tests {
     use super::*;
 
+    fn rotation_fixture_edges(len: usize) -> Vec<SkeletonEdge> {
+        (0..len)
+            .map(|i| {
+                let value = (1u64 << 40) + i as u64;
+                SkeletonEdge {
+                    src: NodeId(value),
+                    dst: NodeId(value + 1),
+                    real_edge: EdgeId(value + 2),
+                    virtual_id: value + 3,
+                    twin_tree_node: TreeNodeId(value + 4),
+                    twin_edge_idx: value + 5,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn contiguous_skeleton_rotation_matches_materialized_order() {
+        let cap = 64 * 1024 / std::mem::size_of::<SkeletonEdge>();
+        for len in [
+            0,
+            1,
+            2,
+            3,
+            7,
+            31,
+            64,
+            cap,
+            cap + 1,
+            2 * cap,
+            2 * cap + 1,
+            4093,
+            10007,
+            65537,
+            121393,
+        ] {
+            let original = rotation_fixture_edges(len);
+            let mut shifts = if len <= 64 {
+                (0..=len).collect::<Vec<_>>()
+            } else {
+                vec![
+                    0,
+                    1,
+                    len,
+                    len / 2,
+                    cap.min(len),
+                    (cap + 1).min(len),
+                    len.saturating_sub(cap),
+                    len.saturating_sub(cap + 1),
+                    46368.min(len),
+                    75025.min(len),
+                ]
+            };
+            shifts.sort_unstable();
+            shifts.dedup();
+            for mid in shifts {
+                let expected = original[mid..]
+                    .iter()
+                    .chain(&original[..mid])
+                    .copied()
+                    .collect::<Vec<_>>();
+                let mut actual = original.clone();
+                rotate_skeleton_edges_left(&mut actual, mid);
+                assert_eq!(actual, expected, "len={len} mid={mid}");
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_skeleton_root_swap_matches_materialized_ranges() {
+        for [first, middle, root] in [
+            [0, 0, 0],
+            [0, 8099, 4093],
+            [4093, 8191, 0],
+            [1365, 65537, 2731],
+            [4093, 50021, 60817],
+            [75025, 17, 46368],
+            [46368, 17, 75025],
+            [5003, 20011, 5003],
+            [1, 3, 65537],
+            [65537, 1, 1],
+        ] {
+            let offsets = [
+                0,
+                first,
+                first + middle / 2,
+                first + middle,
+                first + middle + root,
+                first + middle + root + 11,
+            ];
+            let original = rotation_fixture_edges(offsets[5]);
+            let mut expected = Vec::with_capacity(original.len());
+            let mut expected_offsets = vec![0u64];
+            for node in [3, 1, 2, 0, 4] {
+                expected.extend_from_slice(&original[offsets[node]..offsets[node + 1]]);
+                expected_offsets.push(expected.len() as u64);
+            }
+            let mut actual = original;
+            let mut actual_offsets = offsets.map(|offset| offset as u64);
+            swap_skeleton_csr_first_with(&mut actual, &mut actual_offsets, 3);
+            assert_eq!(
+                actual, expected,
+                "first={first} middle={middle} root={root}"
+            );
+            assert_eq!(actual_offsets.as_slice(), expected_offsets);
+        }
+    }
+
     #[test]
     fn sp_compress_owned_wide_raw_core_preserves_complete_tree_and_mapping() {
         fn graph(n: usize, edges: &[(u64,u64)]) -> Graph {
@@ -8252,12 +8897,76 @@ mod stack_tests {
 
     #[test]
     fn packed_stack_values_round_trip() {
-        let mut values = StackValues::new(2, true);
+        let mut values = StackValues::new(2, STACK_PACKED_MAX);
         values.ensure_slot(1);
         values.set(0, -1);
         values.set(1, STACK_PACKED_MAX as i64);
         assert_eq!(values.get(0), -1);
         assert_eq!(values.get(1), STACK_PACKED_MAX as i64);
+    }
+
+    #[test]
+    fn stack_width_keeps_rank_n_beside_its_sentinel() {
+        for nodes in [
+            u32::MAX as u64 - 1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            STACK_PACKED_MAX,
+            STACK_PACKED_MAX + 1,
+        ] {
+            let mut values = StackValues::new(2, nodes);
+            assert_eq!(
+                matches!(values, StackValues::Compact(_)),
+                nodes < u32::MAX as u64,
+            );
+            assert_eq!(
+                matches!(values, StackValues::Packed { .. }),
+                nodes >= u32::MAX as u64 && nodes <= STACK_PACKED_MAX,
+            );
+            values.ensure_slot(1);
+            values.set(0, -1);
+            values.set(1, nodes as i64);
+            assert_eq!(values.get(0), -1);
+            assert_eq!(values.get(1), nodes as i64);
+            values.set(0, 0);
+            assert_eq!(values.get(0), 0);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "stack value does not fit beside the 32-bit sentinel")]
+    fn compact_stack_rejects_a_rank_that_aliases_its_sentinel() {
+        let mut values = StackValues::new(1, u32::MAX as u64 - 1);
+        values.set(0, u32::MAX as i64);
+    }
+
+    #[test]
+    fn compact_rank_column_keeps_the_full_unsigned_domain() {
+        let input = [0, 1, i32::MAX as i64 + 1, u32::MAX as i64];
+        let mut values = CompactRankColumn::with_capacity(input.len());
+        for value in input {
+            values.push_value(value);
+        }
+        for (index, expected) in input.into_iter().enumerate() {
+            assert_eq!(values.value(index), expected);
+        }
+        values.add_value(1, u32::MAX as i64 - 1);
+        assert_eq!(values.value(1), u32::MAX as i64);
+        let values = CompactRankColumn::filled(2, u32::MAX as i64);
+        assert_eq!(values.value(0), u32::MAX as i64);
+        assert_eq!(values.value(1), u32::MAX as i64);
+    }
+
+    #[test]
+    #[should_panic(expected = "node rank does not fit in a 32-bit column")]
+    fn compact_rank_column_rejects_signed_permutation_markers() {
+        let _ = CompactRankColumn::filled(1, -1);
+    }
+
+    #[test]
+    #[should_panic(expected = "node rank does not fit in a 32-bit column")]
+    fn compact_rank_column_rejects_rank_overflow() {
+        let _ = CompactRankColumn::filled(1, u32::MAX as i64 + 1);
     }
 
     #[test]
@@ -8305,6 +9014,11 @@ mod stack_tests {
         let packed_high = interleaved.iter().map(|&node| (node >> 32) as u8).collect();
         let storages = vec![
             NodeColumn::Compact(interleaved.iter().map(|&node| node as u32).collect()),
+            NodeColumn::SplitCompact {
+                source: sources.iter().map(|&node| node as u32).collect(),
+                target: targets.iter().map(|&node| node as u32).collect(),
+                target_ready: true,
+            },
             NodeColumn::Packed {
                 low: packed_low,
                 high: packed_high,
@@ -9032,32 +9746,203 @@ mod stack_tests {
         }
     }
 
+    #[test]
+    fn component_radix_width_follows_endpoints_independently_of_indices() {
+        fn sorted_indices<C: U64Column>(comp: &SplitComponent, passes: usize) -> Vec<u64> {
+            let mut order = C::filled(comp.edges.len(), 0);
+            let mut scratch = C::filled(comp.edges.len(), 0);
+            for index in 0..comp.edges.len() {
+                order.set_value(index, index as u64);
+            }
+            radix_sort_component_indices(comp, &mut order, &mut scratch, passes);
+            (0..order.len()).map(|index| order.value(index)).collect()
+        }
+
+        for (max_endpoint, passes) in [
+            (u32::MAX as u64 - 1, 2),
+            (u32::MAX as u64, 2),
+            (u32::MAX as u64 + 1, 3),
+            (U40_MAX - 1, 3),
+            (U40_MAX, 3),
+            (U40_MAX + 1, 4),
+            (u64::MAX - 1, 4),
+        ] {
+            assert_eq!(endpoint_radix_passes(max_endpoint), passes);
+            let pairs = [
+                (max_endpoint, 0),
+                (1, max_endpoint),
+                (max_endpoint, 1),
+                (0, max_endpoint),
+                (max_endpoint / 2, max_endpoint / 2 + 1),
+                (3, 2),
+                (1, 0),
+                (max_endpoint, max_endpoint - 1),
+            ];
+            let edges = (0..80)
+                .map(|index| {
+                    let (src, dst) = pairs[index % pairs.len()];
+                    StackEdge {
+                        src,
+                        dst,
+                        // edge ids don't decide the index or key width either
+                        eid: (1u64 << 55) + index as u64,
+                    }
+                })
+                .collect();
+            let comp = SplitComponent::<Vec<StackEdge>>::new(edges, 0, 1);
+            let mut expected = (0..comp.edges.len() as u64).collect::<Vec<_>>();
+            expected.sort_by_key(|&index| {
+                let edge = comp.edges[index as usize];
+                (edge.src.min(edge.dst), edge.src.max(edge.dst))
+            });
+            assert_eq!(sorted_indices::<PackedU40Column>(&comp, passes), expected);
+            assert_eq!(sorted_indices::<Vec<u64>>(&comp, passes), expected);
+
+            let mut next = 1u64 << 56;
+            let mut reference_next = next;
+            let expected_split = split_internal_parallels_sorted::<Vec<u64>, _>(
+                comp.clone(),
+                &mut reference_next,
+                4,
+            );
+            let split = split_internal_parallels(comp, &mut next);
+            assert_eq!(split, expected_split);
+            assert_eq!(next, reference_next);
+        }
+    }
+
     fn triconn_with_columns<C: U64Column, S: I64Column, V: VirtualValueColumn>(
         graph: &Graph,
+        consumed: &[bool],
+        use_edge_ids_as_slots: bool,
+    ) -> (Vec<SplitComponent>, u64) {
+        triconn_with_rank_columns::<C, S, S, V>(graph, consumed, use_edge_ids_as_slots)
+    }
+
+    fn triconn_with_rank_columns<
+        C: U64Column,
+        S: I64Column,
+        R: I64Column,
+        V: VirtualValueColumn,
+    >(
+        graph: &Graph,
+        consumed: &[bool],
+        use_edge_ids_as_slots: bool,
     ) -> (Vec<SplitComponent>, u64) {
         let mut graph = graph.clone();
         let mut next_virtual = graph.num_edges() as u64;
         let reference = EdgeId(0);
-        let mut view = GraphMut(&mut graph);
-        let components = triconn_decompose_impl::<C, S, V, Vec<StackEdge>, _>(
+        let mut view = GraphMut::<true>(&mut graph);
+        let components = triconn_decompose_impl::<C, S, R, V, Vec<StackEdge>, _>(
             &mut view,
             reference,
             &mut next_virtual,
-            &[],
+            consumed,
+            use_edge_ids_as_slots,
         );
         (components, next_virtual)
     }
 
     #[test]
+    fn local_nodes_reject_stale_component_indices() {
+        fn check<C: U64Column, M: NodeMappingStorage, const ABSOLUTE: bool>() {
+            let mut local = C::filled(8, 0);
+            let mut mapping = M::empty();
+            let mut expected_mapping = Vec::new();
+            for nodes in [
+                &[0, 2, 4, 0, 2][..],
+                &[4, 0, 1, 2, 4][..],
+                &[7, 6, 5, 4, 3, 2, 1, 0, 7][..],
+                &[1, 0, 1][..],
+                &[][..],
+                &[0, 7, 0, 7][..],
+            ] {
+                let start = mapping.node_count();
+                let mut count = 0;
+                let mut expected = Vec::new();
+                for &node in nodes {
+                    let want = match expected.iter().position(|&value| value == node) {
+                        Some(index) => index,
+                        None => {
+                            expected.push(node);
+                            expected.len() - 1
+                        }
+                    };
+                    assert_eq!(
+                        local_node::<C, M, ABSOLUTE>(node, &mut local, start, &mut mapping, &mut count),
+                        want as u64,
+                    );
+                }
+                assert_eq!(count as usize, expected.len());
+                expected_mapping.extend(expected.into_iter().map(NodeId));
+                assert_eq!(mapping.node_count(), expected_mapping.len());
+                for (index, &node) in expected_mapping.iter().enumerate() {
+                    assert_eq!(mapping.node(index), node);
+                }
+            }
+        }
+        check::<Vec<u64>, Vec<NodeId>, false>();
+        check::<PackedU40Column, Vec<NodeId>, false>();
+        check::<Vec<u64>, PackedU40Column, false>();
+        check::<PackedU40Column, PackedU40Column, false>();
+        check::<Vec<u64>, Vec<NodeId>, true>();
+        check::<PackedU40Column, Vec<NodeId>, true>();
+        check::<Vec<u64>, PackedU40Column, true>();
+        check::<PackedU40Column, PackedU40Column, true>();
+    }
+
+    #[test]
+    fn absolute_mapping_indices_keep_column_boundaries() {
+        for (edges, components, fits) in [
+            (0, 0, true),
+            (U40_MAX as usize / 2, 0, true),
+            (U40_MAX as usize / 2, 1, false),
+            (0, U40_MAX as usize / 2 + 1, false),
+            (usize::MAX, usize::MAX, false),
+        ] {
+            assert_eq!(
+                absolute_mapping_indices_fit::<PackedU40Column>(edges, components),
+                fits,
+            );
+        }
+        assert!(absolute_mapping_indices_fit::<Vec<u64>>(
+            U40_MAX as usize,
+            U40_MAX as usize,
+        ));
+        assert!(!absolute_mapping_indices_fit::<Vec<u64>>(usize::MAX, usize::MAX));
+    }
+
+    #[test]
     fn packed_triconn_columns_match_plain_columns() {
         let check = |graph: &Graph| {
-            let plain = triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(graph);
+            let plain = triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(graph, &[], true);
             let packed =
-                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph);
+                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph, &[], true);
             assert_eq!(packed, plain);
             let packed_u32 =
-                triconn_with_columns::<PackedU40Column, PackedI40Column, Vec<u32>>(graph);
+                triconn_with_columns::<PackedU40Column, PackedI40Column, Vec<u32>>(graph, &[], true);
             assert_eq!(packed_u32, plain);
+            let compact_ranks = triconn_with_rank_columns::<
+                Vec<u64>,
+                Vec<i64>,
+                CompactRankColumn,
+                Vec<u32>,
+            >(graph, &[], true);
+            assert_eq!(compact_ranks, plain);
+            let packed_compact_ranks = triconn_with_rank_columns::<
+                PackedU40Column,
+                PackedI40Column,
+                CompactRankColumn,
+                Vec<u32>,
+            >(graph, &[], true);
+            assert_eq!(packed_compact_ranks, plain);
+            let explicit = triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(graph, &[], false);
+            assert_eq!(plain, explicit);
+            let explicit_packed =
+                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(
+                    graph, &[], false,
+                );
+            assert_eq!(packed, explicit_packed);
             let component_types =
                 classify_components_parallel(&plain.0, graph.num_nodes(), graph.num_edges()).0;
 
@@ -9065,6 +9950,7 @@ mod stack_tests {
                 Vec<u64>,
                 Vec<SkeletonEdge>,
                 Vec<NodeId>,
+                true,
                 true,
                 Vec<StackEdge>,
             >(
@@ -9079,6 +9965,7 @@ mod stack_tests {
                 PackedU40Column,
                 Vec<SkeletonEdge>,
                 Vec<NodeId>,
+                true,
                 true,
                 Vec<StackEdge>,
             >(
@@ -9096,6 +9983,7 @@ mod stack_tests {
                 Vec<SkeletonEdge>,
                 Vec<NodeId>,
                 false,
+                false,
                 Vec<StackEdge>,
             >(
                 graph.num_nodes(),
@@ -9110,6 +9998,7 @@ mod stack_tests {
                 PackedU40Column,
                 PackedSkeletonEdges,
                 PackedU40Column,
+                false,
                 false,
                 Vec<StackEdge>,
             >(
@@ -9178,21 +10067,40 @@ mod stack_tests {
     }
 
     #[test]
+    fn missing_work_edge_uses_explicit_adjacency_slots() {
+        let graph = Graph::from_edge_arrays(
+            5,
+            &[0, 1, 2, 3, 4, 0, 1],
+            &[1, 2, 3, 4, 0, 2, 3],
+        );
+        let consumed = [false, false, false, false, false, true, false];
+        let result =
+            triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(&graph, &consumed, true);
+        let explicit =
+            triconn_with_columns::<Vec<u64>, Vec<i64>, Vec<u32>>(&graph, &consumed, false);
+        assert_eq!(result, explicit);
+        assert!(result.0.iter().all(|component| {
+            component.edges.iter().all(|edge| edge.eid != 5)
+        }));
+    }
+
+    #[test]
     fn packed_remainder_matches_plain_triconn() {
         let check = |graph: &Graph| {
             let plain =
-                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph);
+                triconn_with_columns::<PackedU40Column, PackedI40Column, PackedU40Column>(graph, &[], true);
 
             let mut graph = graph.clone();
             let mut next_virtual = graph.num_edges() as u64;
-            let mut view = GraphMut(&mut graph);
+            let mut view = GraphMut::<true>(&mut graph);
             let packed = triconn_decompose_impl::<
                 PackedU40Column,
+                PackedI40Column,
                 PackedI40Column,
                 PackedU40Column,
                 StackEdges,
                 _,
-            >(&mut view, EdgeId(0), &mut next_virtual, &[]);
+            >(&mut view, EdgeId(0), &mut next_virtual, &[], true);
             let unpacked = packed
                 .into_iter()
                 .map(|component| SplitComponent {
@@ -9219,6 +10127,115 @@ mod stack_tests {
         for graph in &graphs {
             check(graph);
         }
+    }
+
+    #[test]
+    fn source_phi_order_matches_global_stable_order_with_ties_and_gaps() {
+        fn check<C: U64Column>(nodes: usize, input: &[Option<(usize, u64)>]) {
+            let mut expected_offsets = C::filled(nodes + 1, 0);
+            let mut keys = C::with_capacity(input.len());
+            let mut edges = C::with_capacity(input.len());
+            for (edge, &entry) in input.iter().enumerate() {
+                if let Some((source, phi)) = entry {
+                    keys.push_value(phi);
+                    edges.push_value(edge as u64);
+                    expected_offsets.set_value(source + 1, expected_offsets.value(source + 1) + 1);
+                }
+            }
+            for source in 0..nodes {
+                expected_offsets.set_value(
+                    source + 1,
+                    expected_offsets.value(source + 1) + expected_offsets.value(source),
+                );
+            }
+            let count = edges.len();
+            let mut expected = C::filled(count, 0);
+            let mut scratch = C::filled(count, 0);
+            radix_sort_u64_pairs(&mut keys, &mut edges, &mut expected, &mut scratch);
+            for index in (0..count).rev() {
+                let edge = edges.value(index);
+                let source = input[edge as usize].unwrap().0;
+                let position = expected_offsets.value(source + 1) - 1;
+                expected_offsets.set_value(source + 1, position);
+                expected.set_value(position as usize, edge);
+            }
+            for source in 1..nodes {
+                expected_offsets.set_value(source, expected_offsets.value(source + 1));
+            }
+            expected_offsets.set_value(nodes, count as u64);
+
+            let mut offsets = C::filled(nodes + 1, 0);
+            let mut ordered = C::with_capacity(0);
+            assert_eq!(
+                order_edges_by_source_phi(
+                    nodes, input.len(), &mut offsets, &mut ordered,
+                    |edge| input[edge].map(|(source, _)| source),
+                    |edge| input[edge].unwrap().1,
+                ),
+                count,
+            );
+            for index in 0..=nodes {
+                assert_eq!(offsets.value(index), expected_offsets.value(index));
+            }
+            for index in 0..count {
+                assert_eq!(ordered.value(index), expected.value(index));
+            }
+        }
+
+        check::<Vec<u64>>(0, &[]);
+        check::<PackedU40Column>(0, &[]);
+        let mut state = 0x346aaf53d32904b7u64;
+        for nodes in [1, 2, 7, 65, 257] {
+            for count in [0, 1, 2, 64, 65, 1025, 8193, 65537] {
+                let input = (0..count).map(|edge| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if state % 7 == 0 {
+                        None
+                    } else {
+                        let source = if edge % 3 == 0 { 0 } else { state as usize % nodes };
+                        let phi = if edge % 5 == 0 { (state % 11) + 1 } else { (state >> 27) + 1 };
+                        Some((source, phi))
+                    }
+                }).collect::<Vec<_>>();
+                check::<Vec<u64>>(nodes, &input);
+                check::<PackedU40Column>(nodes, &input);
+            }
+        }
+        check::<Vec<u64>>(2, &[Some((0, u64::MAX - 1)), None, Some((0, 1u64 << 57)), Some((0, 1))]);
+    }
+
+    #[test]
+    fn component_compaction_keeps_headers_and_types_in_place() {
+        let edge = |eid| StackEdge { src: 0, dst: 1, eid };
+        let mut comps = vec![
+            SplitComponent::<StackEdges>::new(Vec::new(), 0, 1),
+            SplitComponent { edges: StackEdges::Plain(vec![edge(0), edge(1)]), pole_a: 0, pole_b: 1 },
+            SplitComponent::<StackEdges>::new(Vec::new(), 2, 3),
+            SplitComponent { edges: StackEdges::Plain(vec![edge(2)]), pole_a: 4, pole_b: 5 },
+        ];
+        let pointer = comps.as_ptr();
+        let capacity = comps.capacity();
+        let kinds = compact_components_in_place(
+            &mut comps,
+            vec![SpqrNodeType::R, SpqrNodeType::P, SpqrNodeType::S, SpqrNodeType::R],
+        );
+        assert_eq!(comps.as_ptr(), pointer);
+        assert_eq!(comps.capacity(), capacity);
+        assert_eq!(kinds, [SpqrNodeType::P, SpqrNodeType::R]);
+        assert_eq!(comps.len(), 2);
+        assert_eq!((comps[0].pole_a, comps[1].pole_a), (0, 4));
+        assert!(comps.iter().all(|comp| matches!(comp.edges, StackEdges::Packed(_))));
+        assert_eq!(comps[0].edges.get(1), edge(1));
+
+        let mut no_virtual = vec![
+            SplitComponent::<Vec<StackEdge>>::new(Vec::new(), 0, 1),
+            SplitComponent::<Vec<StackEdge>>::new(vec![edge(0), edge(1)], 0, 1),
+            SplitComponent::<Vec<StackEdge>>::new(Vec::new(), 2, 3),
+        ];
+        let pointer = no_virtual.as_ptr();
+        assert_eq!(merge_same_type_components(&mut no_virtual, 4, 2), [SpqrNodeType::P]);
+        assert_eq!(no_virtual.as_ptr(), pointer);
+        assert_eq!(no_virtual.len(), 1);
     }
 
     #[test]
@@ -9299,16 +10316,84 @@ mod stack_tests {
 
     #[test]
     fn releasing_work_graph_matches_the_copying_path() {
+        fn endpoint_bytes(column: &NodeColumn) -> Vec<u8> {
+            let u32_bytes = |values: &[u32]| {
+                values.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>()
+            };
+            match column {
+                NodeColumn::Compact(values) => u32_bytes(values),
+                NodeColumn::SplitCompact { source, target, .. } => {
+                    [u32_bytes(source), u32_bytes(target)].concat()
+                }
+                NodeColumn::Wide(values) => {
+                    values.iter().flat_map(|value| value.to_ne_bytes()).collect()
+                }
+                NodeColumn::Packed { low, high } => {
+                    [u32_bytes(low), high.clone()].concat()
+                }
+                NodeColumn::SplitPacked {
+                    source_low, source_high, target_low, target_high, ..
+                } => [
+                    u32_bytes(source_low), source_high.clone(),
+                    u32_bytes(target_low), target_high.clone(),
+                ].concat(),
+            }
+        }
+
         let graph = Graph::from_edge_arrays(
             6,
             &[0, 0, 1, 2, 3, 4, 5, 0, 1, 3, 4],
             &[1, 1, 2, 3, 4, 5, 0, 3, 4, 3, 1],
         );
         let expected = build_spqr(&graph);
-        let mut releasing_graph = graph.clone();
-        let actual = build_spqr_releasing(&mut releasing_graph);
-        assert!(actual.tree == expected.tree);
-        assert_eq!(actual.self_loops, expected.self_loops);
+        let endpoints = (0..graph.targets.len())
+            .map(|index| graph.targets.get(index).0)
+            .collect::<Vec<_>>();
+        let storages = [
+            graph.targets.clone(),
+            NodeColumn::SplitCompact {
+                source: endpoints.iter().skip(1).step_by(2).map(|&node| node as u32).collect(),
+                target: endpoints.iter().step_by(2).map(|&node| node as u32).collect(),
+                target_ready: true,
+            },
+            NodeColumn::Wide(endpoints.clone()),
+            NodeColumn::Packed {
+                low: endpoints.iter().map(|&node| node as u32).collect(),
+                high: vec![0; endpoints.len()],
+            },
+            NodeColumn::SplitPacked {
+                source_low: endpoints.iter().skip(1).step_by(2).map(|&node| node as u32).collect(),
+                source_high: vec![0; graph.num_edges()],
+                target_low: endpoints.iter().step_by(2).map(|&node| node as u32).collect(),
+                target_high: vec![0; graph.num_edges()],
+                target_ready: true,
+            },
+        ];
+        for storage in storages {
+            let kind = std::mem::discriminant(&storage);
+            let bytes = endpoint_bytes(&storage);
+            let mut releasing_graph = graph.clone();
+            let mut consuming_graph = graph.clone();
+            consuming_graph.targets = storage.clone();
+            releasing_graph.targets = storage;
+            let actual = build_spqr_releasing::<false>(&mut releasing_graph, true);
+            assert!(actual.tree == expected.tree);
+            assert_eq!(actual.self_loops, expected.self_loops);
+            assert_eq!(releasing_graph.num_nodes(), graph.num_nodes());
+            assert_eq!(releasing_graph.num_edges(), graph.num_edges());
+            assert_eq!(std::mem::discriminant(&releasing_graph.targets), kind);
+            assert_eq!(endpoint_bytes(&releasing_graph.targets), bytes);
+            assert!(releasing_graph.heads.is_empty());
+            assert!(releasing_graph.next.is_empty());
+
+            let consumed = build_spqr_releasing::<true>(&mut consuming_graph, true);
+            assert!(consumed.tree == expected.tree);
+            assert_eq!(consumed.self_loops, expected.self_loops);
+            assert_eq!(consuming_graph.num_nodes(), graph.num_nodes());
+            assert_eq!(consuming_graph.num_edges(), 0);
+            assert!(consuming_graph.heads.is_empty());
+            assert!(consuming_graph.next.is_empty());
+        }
     }
 
     #[test]
@@ -9489,6 +10574,40 @@ mod stack_tests {
         assert_eq!(graph.edge(EdgeId(0)).dst.0, 1);
         assert_eq!(graph.edge(EdgeId(2)).src.0, 2);
         assert_eq!(graph.edge(EdgeId(2)).dst.0, 0);
+    }
+
+    #[test]
+    fn split_u32_edge_storage_keeps_wide_edge_ids_and_compact_endpoints() {
+        assert!(split_u32_storage_fits(u32::MAX as usize, 4_589_000_000));
+        assert!(!split_u32_storage_fits(u32::MAX as usize + 1, 0));
+        assert!(!split_u32_storage_fits(4, usize::MAX / 2 + 1));
+        assert!(!split_u32_storage_fits(4, isize::MAX as usize / 4 + 1));
+
+        let mut graph = Graph::with_split_edge_storage_u32(4, 4).unwrap();
+        assert!(graph.split_edge_storage_u32().is_none());
+        assert!(graph.split_edge_storage_target_mut_u32().is_none());
+        assert!(!graph.finalize_edge_storage());
+        graph.split_edge_storage_source_mut_u32().unwrap().copy_from_slice(&[0, 1, 2, 3]);
+        assert!(graph.allocate_split_edge_storage_target_u32());
+        assert!(!graph.allocate_split_edge_storage_target_u32());
+        graph.split_edge_storage_target_mut_u32().unwrap().copy_from_slice(&[1, 2, 3, 0]);
+        let (source, target) = graph.split_edge_storage_u32().unwrap();
+        assert_eq!((source.len() + target.len()) * std::mem::size_of::<u32>(), 8 * 4);
+        assert!(graph.split_packed_edge_storage().is_none());
+        assert!(graph.finalize_edge_storage());
+        assert!(graph.split_edge_storage_source_mut_u32().is_none());
+        assert!(graph.split_edge_storage_target_mut_u32().is_none());
+
+        let wide_label = u32::MAX as u64 + 37;
+        let labels = graph.compact_work_graph::<Vec<u64>>(
+            &[true, true, false, false],
+            SelfLoopFlags::from_slice(&[false; 4]),
+            &[(0, 2, wide_label)],
+        );
+        assert_eq!(labels, vec![2, 3, wide_label]);
+        let (source, target) = graph.split_edge_storage_u32().unwrap();
+        assert_eq!(source, &[2, 3, 0]);
+        assert_eq!(target, &[3, 0, 2]);
     }
 
     #[test]
