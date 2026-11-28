@@ -764,8 +764,55 @@ bool sp_compress_handle_attach_endpoints_ffi_u64(
     const uint64_t* src_ptr,
     const uint64_t* dst_ptr,
     uint64_t edges_len);
+bool sp_compress_handle_attach_endpoints_ffi_u32(
+    SpCompressHandle* handle,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len);
 struct SpqrResult64* sp_compress_handle_reconstruct_attached_ffi_u64(
     SpCompressHandle* handle);
+
+/* Endpoint-only u32 columns with u64 original edge positions and wide output. */
+SpCompressHandle* sp_compress_indexed_ffi_u32(
+    uint64_t n_nodes,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    uint8_t build_core_spqr);
+/* Consuming logical-query handle, with no inverse core edge-owner table. */
+SpCompressHandle* sp_compress_indexed_query_ffi_u32(
+    uint64_t n_nodes,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len);
+/* Same handle, for a caller that excluded every reader of the 24-byte core
+ * catalogue (panel-b/stats query metrics read core_edges_ptr). A large core
+ * may then keep only its child column: sp_compress_get_tree_u64 reports
+ * core_edges_len == 0 while stats.core_edges_count is unchanged. Only for
+ * sp_compress_handle_into_*logical_plan_ffi_u64; generic reconstruction and
+ * core-tree exports refuse it. BF_DISABLE_WIDE_CORE_CHILD_CONSUME and the
+ * diagnostic NO_CORE_RECIPES/NO_CORE_MAPPING modes keep the full rows. */
+SpCompressHandle* sp_compress_indexed_query_consuming_ffi_u32(
+    uint64_t n_nodes,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len);
+
+SpCompressHandle* sp_compress_indexed_subset_ffi_u32(
+    uint64_t n_nodes,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len,
+    const SpCompressEdgeSelection* selection_ptr,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    uint8_t build_core_spqr);
 
 SpCompressHandle* sp_compress_indexed_ffi_u40(
     uint64_t n_nodes,

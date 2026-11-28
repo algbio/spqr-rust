@@ -43,9 +43,16 @@ typedef struct {
     uint32_t neighbor,twin;
     uint64_t virtual_id;
 } SpCompressLeafRecipe64;
+typedef struct {
+    uint32_t source,target;
+} SpCompressInputEndpoint64;
 
 /* Consumes the handle on all paths; retains core/macros, never reconstructs. */
 SpCompressLogicalPlan64* sp_compress_handle_into_logical_plan_ffi_u64(SpCompressHandle*);
+/* Consumes the handle. The already validated endpoints are in original input
+ * order and must remain immutable and allocated through all plan readers. */
+SpCompressLogicalPlan64* sp_compress_handle_into_borrowed_logical_plan_ffi_u64(
+    SpCompressHandle*,const SpCompressInputEndpoint64*,uint64_t);
 void sp_compress_logical_plan_free_u64(SpCompressLogicalPlan64*);
 bool sp_compress_logical_plan_prepare_readers_ffi_u64(SpCompressLogicalPlan64*);
 SpCompressLogicalPlanView sp_compress_logical_plan_get_view_u64(const SpCompressLogicalPlan64*);

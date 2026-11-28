@@ -36,6 +36,12 @@ pub struct SpqrPayloadResult64 {
     inner: crate::wide::SpqrPayloadResult,
 }
 
+pub struct SpqrPayloadWriter64 {
+    tree: crate::wide::SpqrPayloadTree,
+    released: u16,
+    direct_packed: bool,
+}
+
 #[repr(C)]
 pub struct SpqrPayloadTreeColumns64 {
     pub root: u64,
@@ -54,6 +60,7 @@ pub struct SpqrPayloadTreeColumns64 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SpqrPackedU40Column64 {
     pub low: *const u32,
     pub high: *const u8,
@@ -69,6 +76,15 @@ pub struct SpqrPackedSkeleton64 {
     pub first_edge: SpqrPackedU40Column64,
     pub second_tree: SpqrPackedU40Column64,
     pub second_edge: SpqrPackedU40Column64,
+}
+
+#[repr(C)]
+pub struct SpqrPayloadWriterView64 {
+    pub columns: SpqrPayloadTreeColumns64,
+    pub packed_skeleton: SpqrPackedSkeleton64,
+    pub packed_mapping: SpqrPackedU40Column64,
+    pub plain_skeleton: *const crate::wide::SkeletonEdge,
+    pub flags: u32,
 }
 
 pub(crate) fn make_spqr_result64(inner: crate::wide::SpqrResult) -> *mut SpqrResult64 {
@@ -852,6 +868,79 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_cyclic_u64(
     wide_bc_tree_from_arrays_u64(num_nodes, src, dst, num_edges, false, true)
 }
 
+unsafe fn wide_bc_tree_from_arrays_u32(
+    num_nodes: u64,
+    src: *const u32,
+    dst: *const u32,
+    num_edges: u64,
+    compact: bool,
+    ordered: bool,
+    cyclic: bool,
+) -> *mut WideBCTreeFFI {
+    let Some(num_edges) = ffi_u64_to_usize(num_edges) else {
+        return ptr::null_mut();
+    };
+    if num_edges > isize::MAX as usize / std::mem::size_of::<u32>()
+        || (num_edges > 0 && (src.is_null() || dst.is_null()))
+    {
+        return ptr::null_mut();
+    }
+    let (src, dst) = if num_edges == 0 {
+        (&[][..], &[][..])
+    } else {
+        (slice::from_raw_parts(src, num_edges), slice::from_raw_parts(dst, num_edges))
+    };
+    let inner = match catch_unwind(AssertUnwindSafe(|| {
+        WideBCTree::from_u32_edge_arrays(
+            num_nodes, src, dst, crate::spqr_thread_count(), compact, ordered, cyclic,
+        )
+    })) {
+        Ok(Ok(inner)) => inner,
+        _ => return ptr::null_mut(),
+    };
+    Box::into_raw(Box::new(WideBCTreeFFI { inner }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_u32(
+    num_nodes: u64,
+    src: *const u32,
+    dst: *const u32,
+    num_edges: u64,
+) -> *mut WideBCTreeFFI {
+    wide_bc_tree_from_arrays_u32(num_nodes, src, dst, num_edges, false, false, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_ordered_u32(
+    num_nodes: u64,
+    src: *const u32,
+    dst: *const u32,
+    num_edges: u64,
+) -> *mut WideBCTreeFFI {
+    wide_bc_tree_from_arrays_u32(num_nodes, src, dst, num_edges, false, true, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_compact_u32(
+    num_nodes: u64,
+    src: *const u32,
+    dst: *const u32,
+    num_edges: u64,
+) -> *mut WideBCTreeFFI {
+    wide_bc_tree_from_arrays_u32(num_nodes, src, dst, num_edges, true, false, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_wide_bc_tree_from_arrays_cyclic_compact_u32(
+    num_nodes: u64,
+    src: *const u32,
+    dst: *const u32,
+    num_edges: u64,
+) -> *mut WideBCTreeFFI {
+    wide_bc_tree_from_arrays_u32(num_nodes, src, dst, num_edges, true, false, true)
+}
+
 unsafe fn wide_bc_tree_from_packed_arrays_u40(
     num_nodes: u64,
     src_low: *const u32,
@@ -988,6 +1077,13 @@ pub unsafe extern "C" fn spqr_wide_bc_tree_from_packed_arrays_cyclic_compact_u40
 pub unsafe extern "C" fn spqr_wide_bc_tree_free_u64(tree: *mut WideBCTreeFFI) {
     if !tree.is_null() {
         drop(Box::from_raw(tree));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_wide_bc_tree_release_block_memberships_u64(tree: *mut WideBCTreeFFI) {
+    if let Some(tree) = tree.as_mut() {
+        tree.inner.release_block_memberships();
     }
 }
 
@@ -1368,6 +1464,131 @@ pub unsafe extern "C" fn spqr_payload_result_tree_u64(
         return ptr::null();
     }
     &(*result).inner.tree
+}
+
+// Takes the whole result handle, so it is never left half empty. The writer keeps it until freed
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_result_into_writer_u64(
+    result: *mut SpqrPayloadResult64,
+) -> *mut SpqrPayloadWriter64 {
+    if result.is_null() {
+        return ptr::null_mut();
+    }
+    let SpqrPayloadResult64 { inner } = *Box::from_raw(result);
+    // All zero is a valid value for these fields. The accessor needs its output set before taking &mut
+    let mut packed: SpqrPackedSkeleton64 = std::mem::zeroed();
+    let direct_packed = if spqr_payload_tree_packed_skeleton_u64(&inner.tree, &mut packed) {
+        let max = (1u64 << 40) - 1;
+        packed.first_virtual <= max && packed.first_tree.count <= max - packed.first_virtual
+    } else {
+        false
+    };
+    Box::into_raw(Box::new(SpqrPayloadWriter64 {
+        tree: inner.tree,
+        released: 0,
+        direct_packed,
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_writer_free_u64(writer: *mut SpqrPayloadWriter64) {
+    if !writer.is_null() {
+        drop(Box::from_raw(writer));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_writer_view_u64(
+    writer: *const SpqrPayloadWriter64,
+    out: *mut SpqrPayloadWriterView64,
+) -> bool {
+    let Some(writer) = writer.as_ref() else {
+        return false;
+    };
+    if out.is_null() || writer.released != 0 {
+        return false;
+    }
+    let tree = &writer.tree;
+    let mut columns: SpqrPayloadTreeColumns64 = std::mem::zeroed();
+    if !spqr_payload_tree_columns_u64(tree, &mut columns) {
+        return false;
+    }
+    let empty = SpqrPackedU40Column64 { low: ptr::null(), high: ptr::null(), count: 0 };
+    let mut packed_skeleton = SpqrPackedSkeleton64 {
+        edge_words: ptr::null(), edge_count: 0, first_virtual: 0,
+        first_tree: empty, first_edge: empty, second_tree: empty, second_edge: empty,
+    };
+    let mut packed_mapping = empty;
+    let packed_edges = spqr_payload_tree_packed_skeleton_u64(tree, &mut packed_skeleton);
+    let packed_nodes = spqr_payload_tree_node_mapping_u40(tree, &mut packed_mapping);
+    out.write(SpqrPayloadWriterView64 {
+        columns,
+        packed_skeleton,
+        packed_mapping,
+        plain_skeleton: tree.plain_skeleton_edges(),
+        flags: u32::from(packed_edges) | (u32::from(packed_nodes) << 1),
+    });
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_writer_release_u64(
+    writer: *mut SpqrPayloadWriter64,
+    column: u32,
+) -> bool {
+    let Some(writer) = writer.as_mut() else { return false; };
+    if column > 12 || writer.released & (1u16 << column) != 0 {
+        return false;
+    }
+    const STRUCTURE: u16 = (1 << 6) - 1;
+    const PAIRS: u16 = ((1 << 10) - 1) ^ STRUCTURE;
+    const EDGES: u16 = 1 << 10;
+    let required = match column {
+        0..=5 => (1u16 << column) - 1,
+        6..=9 => STRUCTURE | (((1u16 << column) - 1) & PAIRS)
+            | if writer.direct_packed { 0 } else { EDGES },
+        10 => STRUCTURE | if writer.direct_packed { PAIRS } else { 0 },
+        11 => STRUCTURE | PAIRS | EDGES,
+        12 => (1 << 12) - 1,
+        _ => unreachable!(),
+    };
+    if writer.released & required != required {
+        return false;
+    }
+    if !writer.tree.release_serialized_column(column) {
+        return false;
+    }
+    writer.released |= 1u16 << column;
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_writer_copy_skeleton_edges_u64(
+    writer: *const SpqrPayloadWriter64,
+    first: u64,
+    out: *mut crate::wide::SkeletonEdge,
+    count: u64,
+) -> bool {
+    let Some(writer) = writer.as_ref() else { return false; };
+    // The fallback copy needs these tables until every record is decoded, so fail if they were freed
+    if writer.released & (((1 << 10) - (1 << 6)) | (1 << 10)) != 0 {
+        return false;
+    }
+    spqr_payload_tree_copy_skeleton_edges_u64(&writer.tree, first, out, count)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn spqr_payload_writer_copy_node_mapping_u64(
+    writer: *const SpqrPayloadWriter64,
+    first: u64,
+    out: *mut u64,
+    count: u64,
+) -> bool {
+    let Some(writer) = writer.as_ref() else { return false; };
+    if writer.released & (1 << 12) != 0 {
+        return false;
+    }
+    spqr_payload_tree_copy_node_mapping_u64(&writer.tree, first, out, count)
 }
 
 #[no_mangle]
@@ -3310,6 +3531,40 @@ mod ffi64_tests {
 
             spqr_result_free_u64(r);
             spqr_graph_free_u64(g);
+        }
+    }
+
+    #[test]
+    fn ffi_u32_endpoints_keep_wide_bc_exports() {
+        unsafe {
+            let src = [0u32, 1, 2, 1];
+            let dst = [1u32, 2, 0, 1];
+            let high = [0u8; 4];
+            let narrow = spqr_wide_bc_tree_from_arrays_u32(
+                3, src.as_ptr(), dst.as_ptr(), src.len() as u64);
+            let packed = spqr_wide_bc_tree_from_packed_arrays_u40(
+                3, src.as_ptr(), high.as_ptr(), dst.as_ptr(), high.as_ptr(), src.len() as u64);
+            assert!(!narrow.is_null() && !packed.is_null());
+            let mut node_offsets = [0u64; 3];
+            let mut nodes = [0u64; 4];
+            let mut edge_offsets = [0u64; 3];
+            let mut edges = [0u64; 4];
+            assert!(spqr_wide_bc_tree_bulk_export_u64(narrow, node_offsets.as_mut_ptr(),
+                nodes.as_mut_ptr(), edge_offsets.as_mut_ptr(), edges.as_mut_ptr(), ptr::null_mut()));
+            assert_eq!(node_offsets, [0, 3, 4]);
+            assert_eq!(nodes, [0, 1, 2, 1]);
+            let mut expected_edges = [0u64; 4];
+            assert!(spqr_wide_bc_tree_bulk_export_u64(packed, ptr::null_mut(),
+                ptr::null_mut(), ptr::null_mut(), expected_edges.as_mut_ptr(), ptr::null_mut()));
+            assert_eq!(edges, expected_edges);
+            spqr_wide_bc_tree_free_u64(narrow);
+            spqr_wide_bc_tree_free_u64(packed);
+            let empty = spqr_wide_bc_tree_from_arrays_u32(0, ptr::null(), ptr::null(), 0);
+            assert!(!empty.is_null());
+            spqr_wide_bc_tree_free_u64(empty);
+            assert!(spqr_wide_bc_tree_from_arrays_u32(3, ptr::null(), dst.as_ptr(), 1).is_null());
+            assert!(spqr_wide_bc_tree_from_arrays_u32(3, src.as_ptr(), dst.as_ptr(), u64::MAX).is_null());
+            assert!(spqr_wide_bc_tree_from_arrays_u32(2, src.as_ptr(), dst.as_ptr(), 4).is_null());
         }
     }
 

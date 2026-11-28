@@ -33,7 +33,7 @@ fn build_wide_core_checked<I: ExactSizeIterator<Item = (u32, u32)>>(
     drop(mapper);
     let observed = crate::sp_compress::ffi::observation_start();
     let wide = crate::wide::build_spqr_raw_core_releasing(
-        &mut graph, no_non_loop_parallel, has_self_loop,
+        &mut graph, no_non_loop_parallel, has_self_loop, true,
     );
     crate::sp_compress::ffi::observation_spqr_end(observed, true);
     drop(graph);

@@ -31,6 +31,7 @@ typedef struct SpqrWideBCTreeFFI SpqrWideBCTreeFFI;
 typedef struct SpqrResult64 SpqrResult64;
 typedef struct SpqrTree64 SpqrTree64;
 typedef struct SpqrPayloadResult64 SpqrPayloadResult64;
+typedef struct SpqrPayloadWriter64 SpqrPayloadWriter64;
 typedef struct SpqrPayloadTree64 SpqrPayloadTree64;
 
 typedef struct SkeletonEdge {
@@ -82,6 +83,24 @@ typedef struct SpqrPackedSkeleton64 {
 	SpqrPackedU40Column64 second_tree;
 	SpqrPackedU40Column64 second_edge;
 } SpqrPackedSkeleton64;
+
+typedef struct SpqrPayloadWriterView64 {
+    SpqrPayloadTreeColumns64 columns;
+    SpqrPackedSkeleton64 packed_skeleton;
+    SpqrPackedU40Column64 packed_mapping;
+    const SkeletonEdge64* plain_skeleton;
+    uint32_t flags; /* 1 packed skeleton present; 2 packed mapping present. */
+} SpqrPayloadWriterView64;
+
+enum SpqrPayloadWriteColumn64 {
+    SPQR_PAYLOAD_WRITE_TYPES = 0, SPQR_PAYLOAD_WRITE_PARENTS = 1,
+    SPQR_PAYLOAD_WRITE_CHILD_OFFSETS = 2, SPQR_PAYLOAD_WRITE_CHILDREN = 3,
+    SPQR_PAYLOAD_WRITE_SKELETON_OFFSETS = 4, SPQR_PAYLOAD_WRITE_SKELETON_NODES = 5,
+    SPQR_PAYLOAD_WRITE_FIRST_TREE = 6, SPQR_PAYLOAD_WRITE_FIRST_EDGE = 7,
+    SPQR_PAYLOAD_WRITE_SECOND_TREE = 8, SPQR_PAYLOAD_WRITE_SECOND_EDGE = 9,
+    SPQR_PAYLOAD_WRITE_SKELETON_EDGES = 10,
+    SPQR_PAYLOAD_WRITE_MAPPING_OFFSETS = 11, SPQR_PAYLOAD_WRITE_MAPPING = 12
+};
 
 typedef struct SkeletonEdgeInfo {
 	uint32_t src;
@@ -179,6 +198,25 @@ SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_arrays_cyclic_u64(uint64_t num_nodes,
                                                              const uint64_t* src,
                                                              const uint64_t* dst,
                                                              uint64_t num_edges);
+/* Only endpoints use u32; node/edge counts, input edge positions and all
+ * returned BC-tree IDs retain the wide ABI. */
+SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_arrays_u32(uint64_t num_nodes,
+                                                     const uint32_t* src,
+                                                     const uint32_t* dst,
+                                                     uint64_t num_edges);
+SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_arrays_ordered_u32(uint64_t num_nodes,
+                                                             const uint32_t* src,
+                                                             const uint32_t* dst,
+                                                             uint64_t num_edges);
+SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_arrays_compact_u32(uint64_t num_nodes,
+                                                             const uint32_t* src,
+                                                             const uint32_t* dst,
+                                                             uint64_t num_edges);
+SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_arrays_cyclic_compact_u32(
+    uint64_t num_nodes,
+    const uint32_t* src,
+    const uint32_t* dst,
+    uint64_t num_edges);
 SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_packed_arrays_u40(uint64_t num_nodes,
                                                             const uint32_t* src_low,
                                                             const uint8_t* src_high,
@@ -207,6 +245,9 @@ SpqrWideBCTreeFFI* spqr_wide_bc_tree_from_packed_arrays_cyclic_compact_u40(
     const uint8_t* dst_high,
     uint64_t num_edges);
 void spqr_wide_bc_tree_free_u64(SpqrWideBCTreeFFI* tree);
+/* Invalidate all node/edge membership views after their final consumer.
+ * Borrowed cut-vertex rows stay valid until the tree is freed. */
+void spqr_wide_bc_tree_release_block_memberships_u64(SpqrWideBCTreeFFI* tree);
 void spqr_wide_bc_tree_get_sizes_u64(const SpqrWideBCTreeFFI* tree,
                                      uint64_t* out_num_components,
                                      uint64_t* out_num_blocks,
@@ -247,6 +288,22 @@ SpqrPayloadResult64* spqr_build_u64_payload_releasing(SpqrGraphFFI64* graph);
 /* Requires a biconnected graph without self-loops or parallel edges. */
 SpqrPayloadResult64* spqr_build_u64_simple_payload_releasing(SpqrGraphFFI64* graph);
 void spqr_payload_result_free_u64(SpqrPayloadResult64* result);
+/* Always consumes a non-null result handle. Only writer_free may free the
+ * returned exclusive owner. View pointers remain valid until that column is
+ * released, or until the writer is freed. Obtain the view before any release.
+ * Releases reject unknown, repeated, or out-of-order columns. Raw skeleton
+ * fallback keeps all pair columns until decoding and releasing its records. */
+SpqrPayloadWriter64* spqr_payload_result_into_writer_u64(SpqrPayloadResult64* result);
+void spqr_payload_writer_free_u64(SpqrPayloadWriter64* writer);
+bool spqr_payload_writer_view_u64(const SpqrPayloadWriter64* writer,
+                                 SpqrPayloadWriterView64* out);
+bool spqr_payload_writer_release_u64(SpqrPayloadWriter64* writer, uint32_t column);
+bool spqr_payload_writer_copy_skeleton_edges_u64(const SpqrPayloadWriter64* writer,
+                                                uint64_t first, SkeletonEdge64* out,
+                                                uint64_t count);
+bool spqr_payload_writer_copy_node_mapping_u64(const SpqrPayloadWriter64* writer,
+                                              uint64_t first, uint64_t* out,
+                                              uint64_t count);
 const SpqrPayloadTree64* spqr_payload_result_tree_u64(const SpqrPayloadResult64* result);
 bool spqr_payload_tree_columns_u64(const SpqrPayloadTree64* tree,
                                    SpqrPayloadTreeColumns64* out);

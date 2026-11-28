@@ -2255,6 +2255,7 @@ impl Default for SkeletonEdge {
 }
 
 trait SkeletonEdgeStorage {
+    const INLINE_SMALL_MAPPING: bool = false;
     fn with_capacity(capacity: usize) -> Self;
     fn len(&self) -> usize;
     fn push(&mut self, edge: SkeletonEdge);
@@ -2509,6 +2510,7 @@ impl PackedSkeletonEdges {
 }
 
 impl SkeletonEdgeStorage for PackedSkeletonEdges {
+    const INLINE_SMALL_MAPPING: bool = true;
     fn with_capacity(capacity: usize) -> Self {
         Self {
             edges: Vec::with_capacity(capacity),
@@ -2697,6 +2699,41 @@ pub struct SpqrPayloadTree {
 }
 
 impl SpqrPayloadTree {
+    // Only the serializer calls this. Each column has its own buffer, so freeing one leaves the others
+    pub(crate) fn release_serialized_column(&mut self, column: u32) -> bool {
+        match column {
+            0 => self.node_types = Vec::new(),
+            1 => self.node_parents = Vec::new(),
+            2 => self.children_offsets = Vec::new(),
+            3 => self.children = Vec::new(),
+            4 => self.skeleton_offsets = Vec::new(),
+            5 => self.skeleton_num_nodes = Vec::new(),
+            6..=9 => {
+                if let PayloadSkeletonEdges::Packed { pairs, .. } = &mut self.skeleton_edges {
+                    let empty = PackedU40Column::with_capacity(0);
+                    match column {
+                        6 => pairs.first_tree = empty,
+                        7 => pairs.first_edge = empty,
+                        8 => pairs.second_tree = empty,
+                        9 => pairs.second_edge = empty,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            10 => match &mut self.skeleton_edges {
+                PayloadSkeletonEdges::Plain(edges) => *edges = Vec::new(),
+                PayloadSkeletonEdges::Packed { edges, .. } => edges.edges = Vec::new(),
+            },
+            11 => self.node_mapping_offsets = Vec::new(),
+            12 => match &mut self.node_mapping {
+                PayloadNodeMapping::Plain(mapping) => *mapping = Vec::new(),
+                PayloadNodeMapping::Packed(mapping) => *mapping = PackedU40Column::with_capacity(0),
+            },
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.node_types.len()
     }
@@ -3053,13 +3090,14 @@ impl<
     > SpqrTreeBuilder<E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL>
 {
     #[inline]
-    fn new(num_edges: usize, nodes: usize, skeleton_edges: usize) -> Self {
+    fn new(num_edges: usize, node_types: Vec<SpqrNodeType>, skeleton_edges: usize) -> Self {
+        let nodes = node_types.len();
         let mut skeleton_offsets = Vec::with_capacity(nodes + 1);
         skeleton_offsets.push(0);
         let mut node_mapping_offsets = Vec::with_capacity(nodes + 1);
         node_mapping_offsets.push(0);
         SpqrTreeBuilder {
-            node_types: Vec::with_capacity(nodes),
+            node_types,
             node_parents: Vec::with_capacity(nodes),
             skeleton_num_nodes: Vec::with_capacity(nodes),
             skeleton_offsets,
@@ -3080,9 +3118,8 @@ impl<
     }
 
     #[inline(always)]
-    fn begin_node(&mut self, node_type: SpqrNodeType) -> TreeNodeId {
-        let tid = TreeNodeId(self.node_types.len() as u64);
-        self.node_types.push(node_type);
+    fn begin_node(&mut self) -> TreeNodeId {
+        let tid = TreeNodeId(self.node_parents.len() as u64);
         self.node_parents.push(TreeNodeId::INVALID);
         self.skeleton_num_nodes.push(0);
         if TRACK_MIN_REAL {
@@ -3794,6 +3831,13 @@ impl<const RELEASE_INPUT_EDGES: bool> TreeAssembly for GeneralTreeAssembly<RELEA
     }
 }
 
+#[path = "wide_query_core.rs"]
+mod query_core;
+pub(crate) use query_core::{
+    build_spqr_query_core_releasing, PackedQueryCore, PackedQueryCoreResult,
+    PackedQueryCoreSkeletons, QueryCoreEdge, QueryCoreRecord, QueryCoreResult,
+};
+
 struct PayloadTreeAssembly;
 
 impl TreeAssembly for PayloadTreeAssembly {
@@ -3969,11 +4013,13 @@ pub(crate) fn build_spqr_raw(graph: &Graph) -> SpqrResult {
     SpqrResult { tree, self_loops }
 }
 
-/// Builds the core SPQR tree on the unchanged input edges, keeping edge ids and their order.
+/// Builds the full core result from a graph only the caller uses, keeping edge ids and order.
+/// The caller may skip the reverse edge lookup if it only reads skeletons.
 pub(crate) fn build_spqr_raw_core_releasing(
     graph: &mut Graph,
     no_non_loop_parallel: bool,
     has_self_loop: bool,
+    track_edge_mapping: bool,
 ) -> SpqrResult {
     let mut self_loops = Vec::new();
     let mut flags = Vec::new();
@@ -3994,7 +4040,7 @@ pub(crate) fn build_spqr_raw_core_releasing(
         graph, loop_flags, None,
         if no_non_loop_parallel { MultiEdgeMode::KnownSimple }
         else { MultiEdgeMode::General },
-        true,
+        track_edge_mapping,
     );
     SpqrResult { tree, self_loops }
 }
@@ -4165,7 +4211,7 @@ fn build_spqr_tree_filtered_releasing_impl(
     track_edge_mapping: bool,
 ) -> SpqrTree {
     let mut view = GraphMut::<true>(graph);
-    build_spqr_tree_filtered_view::<_, GeneralTreeAssembly>(
+    build_spqr_tree_filtered_view::<_, GeneralTreeAssembly<true>>(
         &mut view,
         self_loops,
         timings,
@@ -6555,6 +6601,7 @@ fn combine_components<CE: ComponentEdges>(
     combine_components_parallel(multi, work, next_virtual)
 }
 
+#[cfg(test)]
 fn combine_one_component<CE: ComponentEdges>(
     comp: SplitComponent<CE>,
     next_virtual: &mut u64,
@@ -6565,6 +6612,7 @@ fn combine_one_component<CE: ComponentEdges>(
 }
 
 struct CombinedComponentBatch<CE: ComponentEdges> {
+    index: usize,
     parts: Vec<SplitComponent<CE>>,
     local_virtuals: u64,
 }
@@ -6574,49 +6622,49 @@ fn combine_components_parallel<CE: ComponentEdges>(
     work: Vec<SplitComponent<CE>>,
     next_virtual: &mut u64,
 ) -> Vec<SplitComponent<CE>> {
+    combine_components_with_threads(multi, work, next_virtual, spqr_thread_count())
+}
+
+fn combine_components_with_threads<CE: ComponentEdges>(
+    multi: Vec<SplitComponent<CE>>,
+    mut work: Vec<SplitComponent<CE>>,
+    next_virtual: &mut u64,
+    threads: usize,
+) -> Vec<SplitComponent<CE>> {
     const MIN_PAR_COMBINE_COMPONENTS: usize = 1024;
 
     let n = work.len();
-    let threads = spqr_thread_count().min(n.max(1));
+    let threads = threads.min(n.max(1));
     if threads <= 1 || n < MIN_PAR_COMBINE_COMPONENTS {
         let mut out = multi;
-        for comp in work.into_iter().rev() {
-            out.extend(combine_one_component(comp, next_virtual));
+        for mut comp in work.into_iter().rev() {
+            if let Some(parts) = split_internal_parallels_in_place(&mut comp, next_virtual) {
+                out.extend(parts.into_iter().rev());
+            } else {
+                out.push(comp);
+            }
         }
         return out;
     }
 
     let chunk = n.div_ceil(threads);
-    let mut chunks: Vec<Vec<(usize, SplitComponent<CE>)>> = Vec::new();
-    let mut cur: Vec<(usize, SplitComponent<CE>)> = Vec::with_capacity(chunk);
-    for (idx, comp) in work.into_iter().enumerate() {
-        cur.push((idx, comp));
-        if cur.len() == chunk {
-            chunks.push(cur);
-            cur = Vec::with_capacity(chunk);
-        }
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-
     let local_base = *next_virtual;
-    let mut joined = Vec::with_capacity(chunks.len());
+    let mut joined = Vec::with_capacity(threads);
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk_jobs in chunks {
+        let mut handles = Vec::with_capacity(threads);
+        for (chunk_index, chunk_jobs) in work.chunks_mut(chunk).enumerate() {
             handles.push(scope.spawn(move || {
-                let mut local_results = Vec::with_capacity(chunk_jobs.len());
-                for (idx, comp) in chunk_jobs {
+                // components that did not split stay put, and only real splits need a record
+                let mut local_results = Vec::new();
+                for (offset, comp) in chunk_jobs.iter_mut().enumerate() {
                     let mut local_next = local_base;
-                    let parts = combine_one_component(comp, &mut local_next);
-                    local_results.push((
-                        idx,
-                        CombinedComponentBatch {
+                    if let Some(parts) = split_internal_parallels_in_place(comp, &mut local_next) {
+                        local_results.push(CombinedComponentBatch {
+                            index: chunk_index * chunk + offset,
                             parts,
                             local_virtuals: local_next - local_base,
-                        },
-                    ));
+                        });
+                    }
                 }
                 local_results
             }));
@@ -6630,83 +6678,111 @@ fn combine_components_parallel<CE: ComponentEdges>(
         }
     });
 
-    let mut batches: Vec<Option<CombinedComponentBatch<CE>>> = (0..n).map(|_| None).collect();
-    for local_results in joined {
-        for (idx, batch) in local_results {
-            batches[idx] = Some(batch);
-        }
-    }
-
-    let mut bases = vec![0u64; n];
     let mut next = *next_virtual;
-    for idx in (0..n).rev() {
-        bases[idx] = next;
-        let count = batches[idx]
-            .as_ref()
-            .expect("missing parallel SPQR combine batch")
-            .local_virtuals;
-        next = next
-            .checked_add(count)
-            .expect("wide SPQR local virtual id remap overflow");
+    let mut extra_parts = 0usize;
+    for run in joined.iter_mut().rev() {
+        for batch in run.iter_mut().rev() {
+            let base = next;
+            next = next
+                .checked_add(batch.local_virtuals)
+                .expect("wide SPQR local virtual id remap overflow");
+            extra_parts += batch.parts.len() - 1;
+            if base != local_base {
+                for comp in &mut batch.parts {
+                    comp.edges.map_in_place(|mut edge| {
+                        if edge.eid >= local_base {
+                            edge.eid = base
+                                .checked_add(edge.eid - local_base)
+                                .expect("wide SPQR local virtual id remap overflow");
+                        }
+                        edge
+                    });
+                }
+            }
+        }
     }
     *next_virtual = next;
 
-    let mut out = multi;
-    for idx in (0..n).rev() {
-        let mut batch = batches[idx]
-            .take()
-            .expect("missing parallel SPQR combine batch");
-        let base = bases[idx];
-        for comp in &mut batch.parts {
-            comp.edges.map_in_place(|mut edge| {
-                if edge.eid >= local_base {
-                    edge.eid = base
-                        .checked_add(edge.eid - local_base)
-                        .expect("wide SPQR local virtual id remap overflow");
-                }
-                edge
-            });
-        }
-        out.extend(batch.parts);
+    work.reverse();
+    let output_len = n + multi.len() + extra_parts;
+    if output_len == n {
+        return work;
     }
-    out
+    work.resize_with(output_len, || SplitComponent {
+        edges: CE::default(),
+        pole_a: 0,
+        pole_b: 0,
+    });
+    let mut source_end = n;
+    let mut output_end = output_len;
+    // Sources grow from run to run, so their places in the reversed array go down. Fill backward
+    for batch in joined.into_iter().flatten() {
+        let source = n - 1 - batch.index;
+        for index in (source + 1..source_end).rev() {
+            output_end -= 1;
+            work.swap(index, output_end);
+        }
+        for part in batch.parts {
+            output_end -= 1;
+            work[output_end] = part;
+        }
+        source_end = source;
+    }
+    for index in (0..source_end).rev() {
+        output_end -= 1;
+        work.swap(index, output_end);
+    }
+    debug_assert_eq!(output_end, multi.len());
+    for (slot, comp) in work.iter_mut().zip(multi) {
+        *slot = comp;
+    }
+    work
 }
 
+#[cfg(test)]
 fn split_internal_parallels<CE: ComponentEdges>(
-    comp: SplitComponent<CE>,
+    mut comp: SplitComponent<CE>,
     next_virtual: &mut u64,
 ) -> Vec<SplitComponent<CE>> {
+    split_internal_parallels_in_place(&mut comp, next_virtual).unwrap_or_else(|| vec![comp])
+}
+
+fn split_internal_parallels_in_place<CE: ComponentEdges>(
+    comp: &mut SplitComponent<CE>,
+    next_virtual: &mut u64,
+) -> Option<Vec<SplitComponent<CE>>> {
+    if comp.edges.len() <= 2 {
+        return None;
+    }
     if comp.edges.len() <= 64 {
-        let mut verts = [0u64; 128];
+        let mut verts = [0u64; 3];
         let mut vert_len = 0usize;
-        comp.edges.for_each(|e| {
-            if !verts[..vert_len].contains(&e.src) {
-                verts[vert_len] = e.src;
-                vert_len += 1;
+        let mut pairs = [(0u64, 0u64, 0usize); 64];
+        comp.edges.for_each_indexed(|idx, e| {
+            for vertex in [e.src, e.dst] {
+                if vert_len < verts.len() && !verts[..vert_len].contains(&vertex) {
+                    verts[vert_len] = vertex;
+                    vert_len += 1;
+                }
             }
-            if !verts[..vert_len].contains(&e.dst) {
-                verts[vert_len] = e.dst;
-                vert_len += 1;
-            }
+            pairs[idx] = (e.src.min(e.dst), e.src.max(e.dst), idx);
         });
         if vert_len <= 2 {
-            return vec![comp];
+            return None;
         }
 
-        let mut pairs = [(0u64, 0u64); 64];
-        comp.edges.for_each_indexed(|idx, e| {
-            pairs[idx] = if e.src <= e.dst {
-                (e.src, e.dst)
-            } else {
-                (e.dst, e.src)
-            };
-        });
         let pair_slice = &mut pairs[..comp.edges.len()];
+        // the input index breaks ties like the stable radix sort
         pair_slice.sort_unstable();
-        let has_internal_parallel = pair_slice.windows(2).any(|w| w[0] == w[1]);
-        if !has_internal_parallel {
-            return vec![comp];
-        }
+        let first_parallel = pair_slice
+            .windows(2)
+            .position(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1))?;
+        return Some(split_internal_parallels_with_order(
+            comp,
+            next_virtual,
+            |index| pair_slice[index].2,
+            first_parallel,
+        ));
     }
 
     let mut vertices = [0u64; 3];
@@ -6722,14 +6798,22 @@ fn split_internal_parallels<CE: ComponentEdges>(
         }
     });
     if vertex_count <= 2 {
-        return vec![comp];
+        return None;
     }
 
     let endpoint_passes = endpoint_radix_passes(max_endpoint);
     if (comp.edges.len() as u64) < U40_MAX {
-        split_internal_parallels_sorted::<PackedU40Column, CE>(comp, next_virtual, endpoint_passes)
+        split_internal_parallels_sorted_in_place::<PackedU40Column, CE>(
+            comp,
+            next_virtual,
+            endpoint_passes,
+        )
     } else {
-        split_internal_parallels_sorted::<Vec<u64>, CE>(comp, next_virtual, endpoint_passes)
+        split_internal_parallels_sorted_in_place::<Vec<u64>, CE>(
+            comp,
+            next_virtual,
+            endpoint_passes,
+        )
     }
 }
 
@@ -6803,12 +6887,25 @@ fn radix_sort_component_indices<C: U64Column, CE: ComponentEdges>(
     debug_assert!(in_order);
 }
 
+#[cfg(test)]
 fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
-    comp: SplitComponent<CE>,
+    mut comp: SplitComponent<CE>,
     next_virtual: &mut u64,
     endpoint_passes: usize,
 ) -> Vec<SplitComponent<CE>> {
+    split_internal_parallels_sorted_in_place::<C, CE>(&mut comp, next_virtual, endpoint_passes)
+        .unwrap_or_else(|| vec![comp])
+}
+
+fn split_internal_parallels_sorted_in_place<C: U64Column, CE: ComponentEdges>(
+    comp: &mut SplitComponent<CE>,
+    next_virtual: &mut u64,
+    endpoint_passes: usize,
+) -> Option<Vec<SplitComponent<CE>>> {
     let edge_count = comp.edges.len();
+    if edge_count <= 1 {
+        return None;
+    }
     let mut order = C::filled(edge_count, 0);
     let mut scratch = C::filled(edge_count, 0);
     for index in 0..edge_count {
@@ -6816,40 +6913,49 @@ fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
     }
     radix_sort_component_indices(&comp, &mut order, &mut scratch, endpoint_passes);
 
-    let mut pos = 0usize;
-    let mut has_parallel = false;
-    while pos < edge_count {
-        let first = comp.edges.get(order.value(pos) as usize);
-        let pair = (first.src.min(first.dst), first.src.max(first.dst));
-        let mut end = pos + 1;
-        while end < edge_count {
-            let edge = comp.edges.get(order.value(end) as usize);
-            if (edge.src.min(edge.dst), edge.src.max(edge.dst)) != pair {
-                break;
-            }
-            end += 1;
-        }
-        if end - pos >= 2 {
-            has_parallel = true;
+    let first = comp.edges.get(order.value(0) as usize);
+    let mut previous_pair = (first.src.min(first.dst), first.src.max(first.dst));
+    let mut first_parallel = None;
+    for index in 1..edge_count {
+        let edge = comp.edges.get(order.value(index) as usize);
+        let pair = (edge.src.min(edge.dst), edge.src.max(edge.dst));
+        if previous_pair == pair {
+            first_parallel = Some(index - 1);
             break;
         }
-        pos = end;
+        previous_pair = pair;
     }
-    if !has_parallel {
-        return vec![comp];
-    }
+    let first_parallel = first_parallel?;
 
     drop(scratch);
+    Some(split_internal_parallels_with_order(
+        comp,
+        next_virtual,
+        |index| order.value(index) as usize,
+        first_parallel,
+    ))
+}
+
+fn split_internal_parallels_with_order<CE: ComponentEdges>(
+    comp: &mut SplitComponent<CE>,
+    next_virtual: &mut u64,
+    edge_index: impl Fn(usize) -> usize,
+    first_parallel: usize,
+) -> Vec<SplitComponent<CE>> {
+    let edge_count = comp.edges.len();
     let mut result: Vec<SplitComponent<CE>> = Vec::new();
     let mut remainder_edges = CE::with_capacity(edge_count);
-    let mut pos = 0usize;
+    for index in 0..first_parallel {
+        remainder_edges.push(comp.edges.get(edge_index(index)));
+    }
+    let mut pos = first_parallel;
     while pos < edge_count {
-        let first = comp.edges.get(order.value(pos) as usize);
+        let first = comp.edges.get(edge_index(pos));
         let a = first.src.min(first.dst);
         let b = first.src.max(first.dst);
         let mut end = pos + 1;
         while end < edge_count {
-            let edge = comp.edges.get(order.value(end) as usize);
+            let edge = comp.edges.get(edge_index(end));
             if edge.src.min(edge.dst) != a || edge.src.max(edge.dst) != b {
                 break;
             }
@@ -6859,7 +6965,7 @@ fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
             let vid = next_virtual_id(next_virtual);
             let mut bond_edges = CE::with_capacity(end - pos + 1);
             for index in pos..end {
-                bond_edges.push(comp.edges.get(order.value(index) as usize));
+                bond_edges.push(comp.edges.get(edge_index(index)));
             }
             bond_edges.push(StackEdge {
                 src: a,
@@ -6886,6 +6992,7 @@ fn split_internal_parallels_sorted<C: U64Column, CE: ComponentEdges>(
         pole_a: comp.pole_a,
         pole_b: comp.pole_b,
     });
+    comp.edges = CE::default();
     result
 }
 
@@ -7172,32 +7279,111 @@ fn merge_same_type_components<CE: ComponentEdges>(
         && (m > u32::MAX as usize
             || (virtual_count as u128) * 6 >= COMPONENT_MERGE_PACKED_MIN_SAVINGS);
     if compact_columns {
-        merge_same_type_components_impl::<PackedU40Column, CE>(comps, m, ctype, virtual_count)
+        if comps.len() as u64 <= PackedComponentOwners::MAX_COMPONENTS {
+            merge_same_type_components_impl::<PackedU40Column, CE, true>(
+                comps, m, ctype, virtual_count)
+        } else {
+            merge_same_type_components_impl::<PackedU40Column, CE, false>(
+                comps, m, ctype, virtual_count)
+        }
     } else {
-        merge_same_type_components_impl::<Vec<u64>, CE>(comps, m, ctype, virtual_count)
+        merge_same_type_components_impl::<Vec<u64>, CE, false>(comps, m, ctype, virtual_count)
     }
 }
 
-fn merge_same_type_components_impl<C: U64Column, CE: ComponentEdges>(
+// Each virtual edge id belongs to up to two components, stored as their XOR so one gives the other.
+// Ids use 38 bits, bit 38 marks a pair and bit 39 marks empty
+struct PackedComponentOwners {
+    low: Vec<u32>,
+    high: Vec<u8>,
+}
+
+impl PackedComponentOwners {
+    const MAX_COMPONENTS: u64 = 1u64 << 38;
+    const EMPTY: u8 = 128;
+    const PAIR: u8 = 64;
+
+    fn empty(len: usize) -> Self {
+        Self { low: vec![0; len], high: vec![Self::EMPTY; len] }
+    }
+
+    fn record(&mut self, id: usize, owner: u64) -> bool {
+        debug_assert!(owner < Self::MAX_COMPONENTS);
+        let high = self.high[id];
+        if high == Self::EMPTY {
+            self.low[id] = owner as u32;
+            self.high[id] = (owner >> 32) as u8;
+            true
+        } else if high & Self::PAIR == 0 {
+            self.low[id] ^= owner as u32;
+            self.high[id] = high ^ (owner >> 32) as u8 ^ Self::PAIR;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn neighbor(&self, id: usize, owner: usize) -> Option<usize> {
+        let high = self.high[id];
+        (high & Self::PAIR != 0).then(|| {
+            (self.low[id] as usize | (usize::from(high & !Self::PAIR) << 32)) ^ owner
+        })
+    }
+
+    #[inline(always)]
+    fn replace_incidence(&mut self, id: usize, old: usize, new: usize) {
+        debug_assert!(self.high[id] != Self::EMPTY);
+        debug_assert!((old as u64) < Self::MAX_COMPONENTS);
+        debug_assert!((new as u64) < Self::MAX_COMPONENTS);
+        let changed = old ^ new;
+        self.low[id] ^= changed as u32;
+        self.high[id] ^= (changed >> 32) as u8;
+    }
+}
+
+fn merge_same_type_components_impl<
+    C: U64Column,
+    CE: ComponentEdges,
+    const XOR_OWNERS: bool,
+>(
     comps: &mut Vec<SplitComponent<CE>>,
     m: usize,
     ctype: Vec<SpqrNodeType>,
     virtual_count: usize,
 ) -> Vec<SpqrNodeType> {
-    let mut comp1 = C::filled(virtual_count, INVALID);
-    let mut comp2 = C::filled(virtual_count, INVALID);
+    let mut comp1 = if XOR_OWNERS {
+        C::with_capacity(0)
+    } else {
+        C::filled(virtual_count, INVALID)
+    };
+    let mut comp2 = if XOR_OWNERS {
+        C::with_capacity(0)
+    } else {
+        C::filled(virtual_count, INVALID)
+    };
+    let mut owners = PackedComponentOwners::empty(
+        if XOR_OWNERS { virtual_count } else { 0 });
+    let mut more_than_two = false;
 
     for (ci, comp) in comps.iter().enumerate() {
         comp.edges.for_each(|e| {
             if (e.eid as usize) >= m {
                 let idx = (e.eid as usize) - m;
-                if comp1.value(idx) == INVALID {
+                if XOR_OWNERS {
+                    more_than_two |= !owners.record(idx, ci as u64);
+                } else if comp1.value(idx) == INVALID {
                     comp1.set_value(idx, ci as u64);
                 } else {
                     comp2.set_value(idx, ci as u64);
                 }
             }
         });
+    }
+    if XOR_OWNERS && more_than_two {
+        drop(owners);
+        return merge_same_type_components_impl::<C, CE, false>(
+            comps, m, ctype, virtual_count);
     }
 
     let mut visited = vec![false; comps.len()];
@@ -7226,23 +7412,34 @@ fn merge_same_type_components_impl<C: U64Column, CE: ComponentEdges>(
                 continue;
             }
 
-            let c1 = comp1.value(vidx);
-            let c2 = comp2.value(vidx);
-            let j = match (c1, c2) {
-                (a, b)
-                    if a != INVALID && b != INVALID && a as usize == i && !visited[b as usize] =>
-                {
-                    b as usize
+            let j = if XOR_OWNERS {
+                match owners.neighbor(vidx, i) {
+                    Some(owner) if !visited[owner] => owner,
+                    _ => {
+                        ei += 1;
+                        continue;
+                    }
                 }
-                (a, b)
-                    if a != INVALID && b != INVALID && b as usize == i && !visited[a as usize] =>
-                {
-                    a as usize
-                }
-                _ => {
-                    ei += 1;
-                    continue;
-                }
+            } else {
+                let c1 = comp1.value(vidx);
+                let c2 = comp2.value(vidx);
+                let j = match (c1, c2) {
+                    (a, b)
+                        if a != INVALID && b != INVALID && a as usize == i && !visited[b as usize] =>
+                    {
+                        b as usize
+                    }
+                    (a, b)
+                        if a != INVALID && b != INVALID && b as usize == i && !visited[a as usize] =>
+                    {
+                        a as usize
+                    }
+                    _ => {
+                        ei += 1;
+                        continue;
+                    }
+                };
+                j
             };
 
             if comps[j].edges.is_empty() || ctype[j] != ti {
@@ -7259,11 +7456,16 @@ fn merge_same_type_components_impl<C: U64Column, CE: ComponentEdges>(
                 if (e.eid as usize) >= m {
                     let idx = (e.eid as usize) - m;
                     if idx < virtual_count {
-                        if comp1.value(idx) == j as u64 {
-                            comp1.set_value(idx, i as u64);
-                        }
-                        if comp2.value(idx) == j as u64 {
-                            comp2.set_value(idx, i as u64);
+                        if XOR_OWNERS {
+                            // once per edge end, and two equal owners cancel out in the XOR
+                            owners.replace_incidence(idx, j, i);
+                        } else {
+                            if comp1.value(idx) == j as u64 {
+                                comp1.set_value(idx, i as u64);
+                            }
+                            if comp2.value(idx) == j as u64 {
+                                comp2.set_value(idx, i as u64);
+                            }
                         }
                     }
                 }
@@ -7274,6 +7476,7 @@ fn merge_same_type_components_impl<C: U64Column, CE: ComponentEdges>(
         }
     }
 
+    drop(owners);
     drop(comp1);
     drop(comp2);
     drop(visited);
@@ -7316,44 +7519,78 @@ fn assemble_spqr_tree<CE: ComponentEdges>(
     next_virtual: u64,
     track_edge_mapping: bool,
 ) -> SpqrTree {
+    let skeleton_edges = components
+        .iter()
+        .try_fold(0usize, |total, component| {
+            total.checked_add(component.edges.len())
+        })
+        .expect("too many SPQR skeleton edges");
+    assemble_counted_spqr_tree(
+        node_count,
+        edge_count,
+        components,
+        component_types,
+        next_virtual,
+        track_edge_mapping,
+        skeleton_edges,
+    )
+}
+
+fn assemble_counted_spqr_tree<CE: ComponentEdges>(
+    node_count: usize,
+    edge_count: usize,
+    components: Vec<SplitComponent<CE>>,
+    component_types: Vec<SpqrNodeType>,
+    next_virtual: u64,
+    track_edge_mapping: bool,
+    skeleton_edges: usize,
+) -> SpqrTree {
     if (node_count <= u32::MAX as usize && edge_count <= u32::MAX as usize)
         || components.len() as u64 >= U40_MAX
     {
         if track_edge_mapping {
-            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
+            assemble_counted_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
                 node_count,
                 edge_count,
                 components,
                 component_types,
                 next_virtual,
+                skeleton_edges,
+                None,
             )
             .into_tree()
         } else {
-            assemble_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
+            assemble_counted_spqr_tree_impl::<Vec<u64>, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
                 node_count,
                 edge_count,
                 components,
                 component_types,
                 next_virtual,
+                skeleton_edges,
+                None,
             )
             .into_tree()
         }
     } else if track_edge_mapping {
-        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
+        assemble_counted_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, true, true, CE>(
             node_count,
             edge_count,
             components,
             component_types,
             next_virtual,
+            skeleton_edges,
+            None,
         )
         .into_tree()
     } else {
-        assemble_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
+        assemble_counted_spqr_tree_impl::<PackedU40Column, Vec<SkeletonEdge>, Vec<NodeId>, false, true, CE>(
             node_count,
             edge_count,
             components,
             component_types,
             next_virtual,
+            skeleton_edges,
+            None,
         )
         .into_tree()
     }
@@ -7413,6 +7650,26 @@ fn assemble_spqr_payload_tree<CE: ComponentEdges>(
     }
 }
 
+const INLINE_SKELETON_EDGES: usize = 4;
+const INLINE_SKELETON_NODES: usize = 2 * INLINE_SKELETON_EDGES + 2;
+
+#[inline(always)]
+fn inline_local_node<M: NodeMappingStorage>(
+    node: u64,
+    originals: &mut [u64; INLINE_SKELETON_NODES],
+    mapping: &mut M,
+    count: &mut u64,
+) -> u64 {
+    let len = *count as usize;
+    if let Some(index) = originals[..len].iter().position(|&original| original == node) {
+        return index as u64;
+    }
+    originals[len] = node;
+    *count += 1;
+    mapping.push_node(NodeId(node));
+    len as u64
+}
+
 #[inline(always)]
 fn local_node<C: U64Column, M: NodeMappingStorage, const ABSOLUTE: bool>(
     node: u64,
@@ -7455,6 +7712,25 @@ fn local_node<C: U64Column, M: NodeMappingStorage, const ABSOLUTE: bool>(
 fn absolute_mapping_indices_fit<C: U64Column>(edges: usize, components: usize) -> bool {
     // each component adds two poles plus two endpoints per edge
     2 * (edges as u128 + components as u128) < C::VALUE_LIMIT as u128
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_RELATIVE_SKELETON_MAPPING: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Lets tests reach the relative mapping cache without 2^39 skeleton edges.
+#[inline(always)]
+fn relative_skeleton_mapping_forced() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_RELATIVE_SKELETON_MAPPING.with(|forced| forced.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 fn peel_component_tree<C: U64Column>(
@@ -7571,82 +7847,173 @@ fn assemble_spqr_tree_impl<
     component_types: Vec<SpqrNodeType>,
     next_virtual: u64,
 ) -> AssembledSpqrTree<E, M> {
+    let (skeleton_edges, last_dense) = components
+        .iter()
+        .enumerate()
+        .try_fold((0usize, None), |(total, last_dense), (index, component)| {
+            let count = component.edges.len();
+            let last_dense = if E::INLINE_SMALL_MAPPING && count > INLINE_SKELETON_EDGES {
+                Some(index)
+            } else {
+                last_dense
+            };
+            total.checked_add(count).map(|total| (total, last_dense))
+        })
+        .expect("too many SPQR skeleton edges");
+    assemble_counted_spqr_tree_impl::<C, E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL, CE>(
+        node_count,
+        edge_count,
+        components,
+        component_types,
+        next_virtual,
+        skeleton_edges,
+        last_dense,
+    )
+}
+
+/// Same assembly, for a caller that already counted the component rows, so they are not walked twice.
+fn assemble_counted_spqr_tree_impl<
+    C: U64Column + PayloadPairColumn,
+    E: SkeletonEdgeStorage,
+    M: NodeMappingStorage,
+    const TRACK_EDGE_MAPPING: bool,
+    const TRACK_MIN_REAL: bool,
+    CE: ComponentEdges,
+>(
+    node_count: usize,
+    edge_count: usize,
+    components: Vec<SplitComponent<CE>>,
+    component_types: Vec<SpqrNodeType>,
+    next_virtual: u64,
+    skeleton_edges: usize,
+    last_dense: Option<usize>,
+) -> AssembledSpqrTree<E, M> {
     let m = edge_count;
     let base = m as u64;
 
-    let skeleton_edges = components
-        .iter()
-        .try_fold(0usize, |total, component| {
+    debug_assert_eq!(
+        Some(skeleton_edges),
+        components.iter().try_fold(0usize, |total, component| {
             total.checked_add(component.edges.len())
         })
-        .expect("too many SPQR skeleton edges");
-    let mut builder = SpqrTreeBuilder::<E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL>::new(
-        m,
-        components.len(),
-        skeleton_edges,
     );
     assert_eq!(component_types.len(), components.len());
-    let absolute = absolute_mapping_indices_fit::<C>(skeleton_edges, components.len());
+    let mut builder = SpqrTreeBuilder::<E, M, TRACK_EDGE_MAPPING, TRACK_MIN_REAL>::new(
+        m,
+        component_types,
+        skeleton_edges,
+    );
+    let absolute = absolute_mapping_indices_fit::<C>(skeleton_edges, components.len())
+        && !relative_skeleton_mapping_forced();
+    macro_rules! append_component {
+        ($comp:ident, $lookup:ident) => {{
+            let mut component_nodes = 0;
+            $lookup($comp.pole_a, &mut builder.node_mapping, &mut component_nodes);
+            $lookup($comp.pole_b, &mut builder.node_mapping, &mut component_nodes);
+            let tid = builder.begin_node();
+            $comp.edges.for_each(|edge| {
+                let src = $lookup(edge.src, &mut builder.node_mapping, &mut component_nodes);
+                let dst = $lookup(edge.dst, &mut builder.node_mapping, &mut component_nodes);
+                let is_real = (edge.eid as usize) < m;
+                builder.push_edge(
+                    tid,
+                    SkeletonEdge {
+                        src: NodeId(src),
+                        dst: NodeId(dst),
+                        real_edge: if is_real { EdgeId(edge.eid) } else { EdgeId::INVALID },
+                        virtual_id: if is_real { INVALID } else { edge.eid },
+                        twin_tree_node: TreeNodeId::INVALID,
+                        twin_edge_idx: INVALID,
+                    },
+                );
+            });
+            builder.finish_node(tid, component_nodes);
+        }};
+    }
     macro_rules! append_components {
         ($absolute:literal) => {{
-            let mut dense_local = C::filled(node_count, 0);
+            if E::INLINE_SMALL_MAPPING {
+                // Small skeletons (at most ten ends) use a stack array. Bigger ones share one big array
+                let mut dense_local = None;
+                let mut originals = [0; INLINE_SKELETON_NODES];
+                for (index, comp) in components.into_iter().enumerate() {
+                    if comp.edges.len() <= INLINE_SKELETON_EDGES {
+                        let mut lookup = |node, mapping: &mut M, count: &mut u64| {
+                            inline_local_node(node, &mut originals, mapping, count)
+                        };
+                        append_component!(comp, lookup);
+                    } else {
+                        let dense = dense_local.get_or_insert_with(|| C::filled(node_count, 0));
+                        let start = builder.node_mapping.node_count();
+                        let mut lookup = |node, mapping: &mut M, count: &mut u64| {
+                            local_node::<C, M, $absolute>(node, dense, start, mapping, count)
+                        };
+                        append_component!(comp, lookup);
+                        if Some(index) == last_dense {
+                            dense_local = None;
+                        }
+                    }
+                }
+            } else {
+                let mut dense_local = C::filled(node_count, 0);
 
-            for (comp, nt) in components.into_iter().zip(component_types) {
-                let mut component_nodes = 0;
-                let mapping_start = builder.node_mapping.node_count();
-                local_node::<C, M, $absolute>(
-                    comp.pole_a,
-                    &mut dense_local,
-                    mapping_start,
-                    &mut builder.node_mapping,
-                    &mut component_nodes,
-                );
-                local_node::<C, M, $absolute>(
-                    comp.pole_b,
-                    &mut dense_local,
-                    mapping_start,
-                    &mut builder.node_mapping,
-                    &mut component_nodes,
-                );
-                let tid = builder.begin_node(nt);
-                comp.edges.for_each(|edge| {
-                    let ls_val = local_node::<C, M, $absolute>(
-                        edge.src,
+                for comp in components {
+                    let mut component_nodes = 0;
+                    let mapping_start = builder.node_mapping.node_count();
+                    local_node::<C, M, $absolute>(
+                        comp.pole_a,
                         &mut dense_local,
                         mapping_start,
                         &mut builder.node_mapping,
                         &mut component_nodes,
                     );
-                    let ld_val = local_node::<C, M, $absolute>(
-                        edge.dst,
+                    local_node::<C, M, $absolute>(
+                        comp.pole_b,
                         &mut dense_local,
                         mapping_start,
                         &mut builder.node_mapping,
                         &mut component_nodes,
                     );
-                    let ls = NodeId(ls_val);
-                    let ld = NodeId(ld_val);
-                    let is_real = (edge.eid as usize) < m;
-                    builder.push_edge(
-                        tid,
-                        SkeletonEdge {
-                            src: ls,
-                            dst: ld,
-                            real_edge: if is_real {
-                                EdgeId(edge.eid)
-                            } else {
-                                EdgeId::INVALID
+                    let tid = builder.begin_node();
+                    comp.edges.for_each(|edge| {
+                        let ls_val = local_node::<C, M, $absolute>(
+                            edge.src,
+                            &mut dense_local,
+                            mapping_start,
+                            &mut builder.node_mapping,
+                            &mut component_nodes,
+                        );
+                        let ld_val = local_node::<C, M, $absolute>(
+                            edge.dst,
+                            &mut dense_local,
+                            mapping_start,
+                            &mut builder.node_mapping,
+                            &mut component_nodes,
+                        );
+                        let ls = NodeId(ls_val);
+                        let ld = NodeId(ld_val);
+                        let is_real = (edge.eid as usize) < m;
+                        builder.push_edge(
+                            tid,
+                            SkeletonEdge {
+                                src: ls,
+                                dst: ld,
+                                real_edge: if is_real {
+                                    EdgeId(edge.eid)
+                                } else {
+                                    EdgeId::INVALID
+                                },
+                                virtual_id: if is_real { INVALID } else { edge.eid },
+                                twin_tree_node: TreeNodeId::INVALID,
+                                twin_edge_idx: INVALID,
                             },
-                            virtual_id: if is_real { INVALID } else { edge.eid },
-                            twin_tree_node: TreeNodeId::INVALID,
-                            twin_edge_idx: INVALID,
-                        },
-                    );
-                });
-                builder.finish_node(tid, component_nodes);
-            }
+                        );
+                    });
+                    builder.finish_node(tid, component_nodes);
+                }
 
-            drop(dense_local);
+                drop(dense_local);
+            }
         }};
     }
     if absolute {
@@ -7880,6 +8247,52 @@ fn swap_skeleton_csr_first_with(edges: &mut [SkeletonEdge], offsets: &mut [u64],
             *offset -= shift as u64;
         }
     }
+}
+
+/// Marks a twin slot that points at a skipped edge header. Real indexes never use bit 63.
+const MERGED_TWIN_SKIP_TAG: u64 = 1 << 63;
+
+/// Local index of edge `edge` of node `node` after `rebuild_with_merges`, or `None` if it was dropped.
+#[inline]
+fn merged_twin_edge_idx(
+    offsets: &[u64],
+    slots: &[u64],
+    skipped: &[u64],
+    node: usize,
+    edge: u64,
+) -> Option<u64> {
+    let start = offsets[node] as usize;
+    let end = offsets[node + 1] as usize;
+    if edge >= end.saturating_sub(start) as u64 {
+        return None;
+    }
+    let slot = slots[node];
+    if slot & MERGED_TWIN_SKIP_TAG == 0 {
+        return Some(slot + edge);
+    }
+    let header = (slot & !MERGED_TWIN_SKIP_TAG) as usize;
+    let count = skipped[header + 1] as usize;
+    match skipped[header + 2..header + 2 + count].binary_search(&edge) {
+        Ok(_) => None,
+        Err(before) => Some(skipped[header] + (edge - before as u64)),
+    }
+}
+
+/// Group value for a new node made of one old node, which keeps its numbering.
+const UNGROUPED_VERTICES: u64 = u64::MAX;
+
+/// True if `originals` has a vertex twice. Long lists are sorted in a reused buffer.
+fn has_repeated_original(originals: &[NodeId], scratch: &mut Vec<u64>) -> bool {
+    if originals.len() <= 16 {
+        return (1..originals.len()).any(|j| originals[..j].contains(&originals[j]));
+    }
+    if originals.windows(2).all(|pair| pair[0] < pair[1]) {
+        return false;
+    }
+    scratch.clear();
+    scratch.extend(originals.iter().map(|v| v.0));
+    scratch.sort_unstable();
+    scratch.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 impl SpqrTree {
@@ -8299,6 +8712,8 @@ impl SpqrTree {
                 any_absorbed = true;
             }
         }
+        // the union find is no longer needed once every root is found
+        drop(parent_set);
 
         if !any_absorbed {
             return;
@@ -8330,53 +8745,84 @@ impl SpqrTree {
             return;
         }
 
-        let mut new_local_maps: Vec<std::collections::HashMap<u64, u64>> =
-            vec![std::collections::HashMap::new(); new_count];
-
+        // Renumber local vertices. An old node alone in its group with distinct vertices keeps its numbers.
+        // Others get numbers in first seen order, going through old nodes in order
+        let mut vertex_group: Vec<u64> = vec![UNGROUPED_VERTICES; new_count];
+        let mut group_count = 0usize;
         for i in 0..n {
-            let new_i = old_to_new[i].idx();
+            if absorbed_into[i].is_some() {
+                let new_i = old_to_new[i].idx();
+                if vertex_group[new_i] == UNGROUPED_VERTICES {
+                    vertex_group[new_i] = group_count as u64;
+                    group_count += 1;
+                }
+            }
+        }
+        let mut remapped_vertices = 0usize;
+        {
+            let mut scratch: Vec<u64> = Vec::new();
+            for i in 0..n {
+                let new_i = old_to_new[i].idx();
+                let map_start = self.node_mapping_offsets[i] as usize;
+                let map_end = self.node_mapping_offsets[i + 1] as usize;
+                if vertex_group[new_i] == UNGROUPED_VERTICES {
+                    let originals = &self.node_mapping[map_start..map_end];
+                    if !has_repeated_original(originals, &mut scratch) {
+                        continue;
+                    }
+                    vertex_group[new_i] = group_count as u64;
+                    group_count += 1;
+                }
+                remapped_vertices += map_end - map_start;
+            }
+        }
+
+        let mut vertex_maps: Vec<std::collections::HashMap<u64, u64>> =
+            vec![std::collections::HashMap::new(); group_count];
+        let mut vertex_remap: Vec<u64> = Vec::with_capacity(remapped_vertices);
+        for i in 0..n {
+            let group = vertex_group[old_to_new[i].idx()];
+            if group == UNGROUPED_VERTICES {
+                continue;
+            }
+            let map = &mut vertex_maps[group as usize];
             let map_start = self.node_mapping_offsets[i] as usize;
             let map_end = self.node_mapping_offsets[i + 1] as usize;
 
             for local_idx in 0..(map_end - map_start) {
                 let orig_node = self.node_mapping[map_start + local_idx].0;
-                let next_idx = new_local_maps[new_i].len() as u64;
-                new_local_maps[new_i].entry(orig_node).or_insert(next_idx);
+                let next_idx = map.len() as u64;
+                vertex_remap.push(*map.entry(orig_node).or_insert(next_idx));
             }
-        }
-
-        let mut local_remaps: Vec<Vec<u64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let new_i = old_to_new[i].idx();
-            let map_start = self.node_mapping_offsets[i] as usize;
-            let map_end = self.node_mapping_offsets[i + 1] as usize;
-            let num_local = map_end - map_start;
-
-            let mut remap = vec![0u64; num_local];
-            for local_idx in 0..num_local {
-                let orig_node = self.node_mapping[map_start + local_idx].0;
-                remap[local_idx] = new_local_maps[new_i][&orig_node];
-            }
-            local_remaps.push(remap);
         }
 
         let mut edge_counts: Vec<u64> = vec![0; new_count];
         let mut child_counts: Vec<u64> = vec![0; new_count];
+        // For each old node, the edges dropped because their twin is in the same merged node
+        // Used again below
+        let mut twin_slots: Vec<u64> = vec![0; n];
+        let mut skipped_words = 0usize;
 
         for i in 0..n {
             let new_i = old_to_new[i].idx();
 
             let edge_start = self.skeleton_offsets[i] as usize;
             let edge_end = self.skeleton_offsets[i + 1] as usize;
+            let mut skipped = 0u64;
             for ei in edge_start..edge_end {
                 let e = &self.skeleton_edges[ei];
                 if e.twin_tree_node.is_valid() {
                     let twin_new = old_to_new[e.twin_tree_node.idx()];
                     if twin_new == TreeNodeId(new_i as u64) {
+                        skipped += 1;
                         continue;
                     }
                 }
                 edge_counts[new_i] += 1;
+            }
+            if skipped != 0 {
+                twin_slots[i] = skipped;
+                skipped_words += 2 + skipped as usize;
             }
 
             if absorbed_into[i].is_none() {
@@ -8419,7 +8865,20 @@ impl SpqrTree {
         for i in 0..new_count {
             new_skeleton_offsets.push(new_skeleton_offsets[i] + edge_counts[i]);
             new_children_offsets.push(new_children_offsets[i] + child_counts[i]);
-            new_mapping_offsets.push(new_mapping_offsets[i] + new_local_maps[i].len() as u64);
+        }
+        // kept old nodes come in new node order
+        for i in 0..n {
+            if absorbed_into[i].is_some() {
+                continue;
+            }
+            let new_i = old_to_new[i].idx();
+            let group = vertex_group[new_i];
+            let vertices = if group == UNGROUPED_VERTICES {
+                self.node_mapping_offsets[i + 1] - self.node_mapping_offsets[i]
+            } else {
+                vertex_maps[group as usize].len() as u64
+            };
+            new_mapping_offsets.push(new_mapping_offsets[new_i] + vertices);
         }
 
         let total_mapping = new_mapping_offsets[new_count] as usize;
@@ -8435,42 +8894,58 @@ impl SpqrTree {
         let mut edge_write_pos: Vec<u64> = new_skeleton_offsets[..new_count].to_vec();
         let mut child_write_pos: Vec<u64> = new_children_offsets[..new_count].to_vec();
 
-        let mut old_to_new_edge_idx: std::collections::HashMap<(u64, u64), u64> =
-            std::collections::HashMap::new();
+        // kept edge `l` of node `t` moves to base + l minus the skipped edges before l,
+        // so store `base`, or a tagged header with the sorted skipped positions
+        let mut twin_skipped: Vec<u64> = Vec::with_capacity(skipped_words);
         {
             let mut counters: Vec<u64> = vec![0u64; new_count];
             for i in 0..n {
                 let new_i = old_to_new[i].idx();
                 let edge_start = self.skeleton_offsets[i] as usize;
                 let edge_end = self.skeleton_offsets[i + 1] as usize;
-                for ei in edge_start..edge_end {
-                    let e = &self.skeleton_edges[ei];
-                    if e.twin_tree_node.is_valid() {
-                        let twin_new = old_to_new[e.twin_tree_node.idx()];
-                        if twin_new == TreeNodeId(new_i as u64) {
-                            continue;
+                let skipped = twin_slots[i];
+                if skipped == 0 {
+                    twin_slots[i] = counters[new_i];
+                } else {
+                    twin_slots[i] = MERGED_TWIN_SKIP_TAG | twin_skipped.len() as u64;
+                    twin_skipped.push(counters[new_i]);
+                    twin_skipped.push(skipped);
+                    for ei in edge_start..edge_end {
+                        let e = &self.skeleton_edges[ei];
+                        if e.twin_tree_node.is_valid()
+                            && old_to_new[e.twin_tree_node.idx()] == TreeNodeId(new_i as u64)
+                        {
+                            twin_skipped.push((ei - edge_start) as u64);
                         }
                     }
-                    old_to_new_edge_idx
-                        .insert((i as u64, (ei - edge_start) as u64), counters[new_i]);
-                    counters[new_i] += 1;
                 }
+                counters[new_i] += edge_end.saturating_sub(edge_start) as u64 - skipped;
             }
         }
 
-        for new_i in 0..new_count {
-            let map = &new_local_maps[new_i];
+        for i in 0..n {
+            if absorbed_into[i].is_some() {
+                continue;
+            }
+            let new_i = old_to_new[i].idx();
             let map_start = new_mapping_offsets[new_i] as usize;
-
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by_key(|(_, &idx)| idx);
-
-            for (orig_node, &new_local) in entries {
-                new_node_mapping[map_start + new_local as usize] = NodeId(*orig_node);
+            let group = vertex_group[new_i];
+            if group == UNGROUPED_VERTICES {
+                let old_start = self.node_mapping_offsets[i] as usize;
+                let old_end = self.node_mapping_offsets[i + 1] as usize;
+                let originals = &self.node_mapping[old_start..old_end];
+                new_node_mapping[map_start..map_start + originals.len()].copy_from_slice(originals);
+                new_skeleton_num_nodes[new_i] = originals.len() as u64;
+            } else {
+                // local indices of one map are 0..len, with no gaps
+                let map = &vertex_maps[group as usize];
+                for (&orig_node, &new_local) in map {
+                    new_node_mapping[map_start + new_local as usize] = NodeId(orig_node);
+                }
+                new_skeleton_num_nodes[new_i] = map.len() as u64;
             }
-
-            new_skeleton_num_nodes[new_i] = map.len() as u64;
         }
+        drop(vertex_maps);
 
         for i in 0..n {
             if absorbed_into[i].is_some() {
@@ -8515,11 +8990,21 @@ impl SpqrTree {
             }
         }
 
+        let mut remap_end = 0usize;
         for i in 0..n {
             let new_i = old_to_new[i].idx();
             let edge_start = self.skeleton_offsets[i] as usize;
             let edge_end = self.skeleton_offsets[i + 1] as usize;
-            let remap = &local_remaps[i];
+            // with no renumbering, every pole stays as it is
+            let renumbered = vertex_group[new_i] != UNGROUPED_VERTICES;
+            let remap: &[u64] = if renumbered {
+                let remap_start = remap_end;
+                remap_end +=
+                    (self.node_mapping_offsets[i + 1] - self.node_mapping_offsets[i]) as usize;
+                &vertex_remap[remap_start..remap_end]
+            } else {
+                &[]
+            };
 
             for ei in edge_start..edge_end {
                 let mut e = self.skeleton_edges[ei];
@@ -8531,19 +9016,26 @@ impl SpqrTree {
                     }
                     e.twin_tree_node = twin_new;
 
-                    let twin_old_tid = self.skeleton_edges[ei].twin_tree_node.0;
+                    let twin_old_tid = self.skeleton_edges[ei].twin_tree_node.idx();
                     let twin_old_eidx = self.skeleton_edges[ei].twin_edge_idx;
-                    if let Some(&new_eidx) = old_to_new_edge_idx.get(&(twin_old_tid, twin_old_eidx))
-                    {
+                    if let Some(new_eidx) = merged_twin_edge_idx(
+                        &self.skeleton_offsets,
+                        &twin_slots,
+                        &twin_skipped,
+                        twin_old_tid,
+                        twin_old_eidx,
+                    ) {
                         e.twin_edge_idx = new_eidx;
                     }
                 }
 
-                let old_src = e.src.0 as usize;
-                let old_dst = e.dst.0 as usize;
-                if old_src < remap.len() && old_dst < remap.len() {
-                    e.src = NodeId(remap[old_src]);
-                    e.dst = NodeId(remap[old_dst]);
+                if renumbered {
+                    let old_src = e.src.0 as usize;
+                    let old_dst = e.dst.0 as usize;
+                    if old_src < remap.len() && old_dst < remap.len() {
+                        e.src = NodeId(remap[old_src]);
+                        e.dst = NodeId(remap[old_dst]);
+                    }
                 }
 
                 let pos = edge_write_pos[new_i] as usize;
@@ -8857,17 +9349,23 @@ mod stack_tests {
                 else if loops { build_spqr_raw(&original) }
                 else { build_spqr_raw_no_self_loops(&original) };
             let mut owned = graph(n, &edges);
-            let result = build_spqr_raw_core_releasing(&mut owned, simple, loops);
+            let result = build_spqr_raw_core_releasing(&mut owned, simple, loops, true);
             assert!(expected.tree == result.tree, "raw tree differs at seed {}", seed);
             assert_eq!(expected.self_loops, result.self_loops);
             assert_eq!(result.tree.edge_to_tree_node.len(), edges.len());
+            let mut expected_without_owners = expected.tree;
+            expected_without_owners.edge_to_tree_node.clear();
+            let mut owned = graph(n, &edges);
+            let result = build_spqr_raw_core_releasing(&mut owned, simple, loops, false);
+            assert!(result.tree == expected_without_owners, "query core differs at seed {}", seed);
+            assert_eq!(expected.self_loops, result.self_loops);
         }
         for n in 0..3usize {
             for edges in [vec![], if n > 0 { vec![(0,0)] } else { vec![] }] {
                 let original = graph(n,&edges);
                 let expected = build_spqr_raw_no_multi_edges(&original);
                 let mut owned = graph(n,&edges);
-                let result = build_spqr_raw_core_releasing(&mut owned,true,!edges.is_empty());
+                let result = build_spqr_raw_core_releasing(&mut owned,true,!edges.is_empty(),true);
                 assert!(expected.tree == result.tree);
                 assert_eq!(expected.self_loops,result.self_loops);
             }
@@ -9266,6 +9764,246 @@ mod stack_tests {
         assert_eq!(parts[0].edges.get(3).eid, 100);
         assert_eq!(parts[1].edges.len(), 63);
         assert_eq!(parts[1].edges.get(0).eid, 100);
+    }
+
+    fn reference_internal_parallel_parts(
+        comp: SplitComponent,
+        next_virtual: &mut u64,
+    ) -> Vec<SplitComponent> {
+        let mut vertices = std::collections::BTreeSet::new();
+        let mut pairs = std::collections::BTreeMap::<(u64, u64), Vec<StackEdge>>::new();
+        for edge in &comp.edges {
+            vertices.extend([edge.src, edge.dst]);
+            pairs
+                .entry((edge.src.min(edge.dst), edge.src.max(edge.dst)))
+                .or_default()
+                .push(*edge);
+        }
+        if vertices.len() <= 2 || pairs.values().all(|edges| edges.len() == 1) {
+            return vec![comp];
+        }
+        let mut parts = Vec::new();
+        let mut remainder = Vec::new();
+        for ((a, b), mut edges) in pairs {
+            if edges.len() == 1 {
+                remainder.push(edges[0]);
+            } else {
+                let eid = *next_virtual;
+                *next_virtual += 1;
+                let virtual_edge = StackEdge {
+                    src: a,
+                    dst: b,
+                    eid,
+                };
+                edges.push(virtual_edge);
+                parts.push(SplitComponent::new(edges, a, b));
+                remainder.push(virtual_edge);
+            }
+        }
+        parts.push(SplitComponent::new(remainder, comp.pole_a, comp.pole_b));
+        parts
+    }
+
+    fn plain_component_parts<CE: ComponentEdges>(
+        components: Vec<SplitComponent<CE>>,
+    ) -> Vec<SplitComponent> {
+        components
+            .into_iter()
+            .map(|comp| {
+                SplitComponent::new(
+                    (0..comp.edges.len())
+                        .map(|index| comp.edges.get(index))
+                        .collect(),
+                    comp.pole_a,
+                    comp.pole_b,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn internal_parallel_split_matches_ordered_map_reference() {
+        let pairs = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1), (0, 0)];
+        for base in [0, u32::MAX as u64, U40_MAX + 1] {
+            for len in 0..=80 {
+                for seed in 0..7 {
+                    let edges = (0..len)
+                        .map(|index| {
+                            let (src, dst) = pairs[(index * (seed + 1) + index / 5) % pairs.len()];
+                            StackEdge {
+                                src: base + src,
+                                dst: base + dst,
+                                eid: index as u64,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let mut expected_next = U40_MAX - 2;
+                    let expected = reference_internal_parallel_parts(
+                        SplitComponent::new(edges.clone(), base + 2, base),
+                        &mut expected_next,
+                    );
+                    let mut next = U40_MAX - 2;
+                    let parts = split_internal_parallels(
+                        SplitComponent::<Vec<StackEdge>>::new(edges.clone(), base + 2, base),
+                        &mut next,
+                    );
+                    assert_eq!(parts, expected, "base={base}, len={len}, seed={seed}");
+                    assert_eq!(next, expected_next);
+                    let mut next = U40_MAX - 2;
+                    let packed = split_internal_parallels(
+                        SplitComponent::<StackEdges>::new(edges, base + 2, base),
+                        &mut next,
+                    );
+                    assert_eq!(plain_component_parts(packed), expected);
+                    assert_eq!(next, expected_next);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_combine_keeps_unchanged_header_and_edge_allocations() {
+        let n = 1031;
+        let work = (0..n)
+            .map(|index| {
+                let a = index as u64 * 3;
+                SplitComponent::<StackEdges>::new(
+                    vec![
+                        StackEdge {
+                            src: a,
+                            dst: a + 1,
+                            eid: a,
+                        },
+                        StackEdge {
+                            src: a + 1,
+                            dst: a + 2,
+                            eid: a + 1,
+                        },
+                        StackEdge {
+                            src: a + 2,
+                            dst: a,
+                            eid: a + 2,
+                        },
+                    ],
+                    a,
+                    a + 1,
+                )
+            })
+            .collect::<Vec<_>>();
+        let headers = work.as_ptr();
+        let edge_allocations = work
+            .iter()
+            .map(|comp| match &comp.edges {
+                StackEdges::Packed(edges) => edges.as_ptr(),
+                StackEdges::Plain(_) => panic!("expected packed input"),
+            })
+            .collect::<Vec<_>>();
+        let mut next = 10_000;
+        let out = combine_components_with_threads(Vec::new(), work, &mut next, 7);
+        assert_eq!(next, 10_000);
+        assert_eq!(out.as_ptr(), headers);
+        for (index, comp) in out.iter().enumerate() {
+            assert_eq!(comp.pole_a, (n - 1 - index) as u64 * 3);
+            match &comp.edges {
+                StackEdges::Packed(edges) => {
+                    assert_eq!(edges.as_ptr(), edge_allocations[n - 1 - index]);
+                }
+                StackEdges::Plain(_) => panic!("unchanged input lost its packed allocation"),
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_combine_matches_serial_order_and_virtual_ids() {
+        for n in [0, 1, 7, 1023, 1024, 1031] {
+            for stride in [1, 31, usize::MAX] {
+                for base in [0, U40_MAX + 1] {
+                    let multi = vec![SplitComponent::new(
+                        vec![StackEdge {
+                            src: base + 8,
+                            dst: base + 9,
+                            eid: 999_999,
+                        }],
+                        base + 8,
+                        base + 9,
+                    )];
+                    let work = (0..n)
+                        .map(|index| {
+                            let a = base + index as u64 * 100;
+                            let eid = index as u64 * 100;
+                            let pairs = if index % stride == 0 || index + 1 == n {
+                                vec![
+                                    (a + 2, a + 3),
+                                    (a, a + 1),
+                                    (a + 3, a + 2),
+                                    (a, a + 1),
+                                    (a + 1, a + 2),
+                                ]
+                            } else {
+                                vec![(a + 2, a), (a, a + 1), (a + 1, a + 2)]
+                            };
+                            SplitComponent::new(
+                                pairs
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(offset, (src, dst))| StackEdge {
+                                        src,
+                                        dst,
+                                        eid: eid + offset as u64,
+                                    })
+                                    .collect(),
+                                a + 3,
+                                a,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let mut expected_next = U40_MAX - 2;
+                    let mut expected = multi.clone();
+                    for comp in work.iter().rev() {
+                        expected.extend(
+                            reference_internal_parallel_parts(comp.clone(), &mut expected_next)
+                                .into_iter()
+                                .rev(),
+                        );
+                    }
+                    for threads in [1, 2, 7] {
+                        let mut next = U40_MAX - 2;
+                        let actual = combine_components_with_threads(
+                            multi.clone(),
+                            work.clone(),
+                            &mut next,
+                            threads,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "n={n}, stride={stride}, base={base}, threads={threads}"
+                        );
+                        assert_eq!(next, expected_next);
+                        let convert = |comps: Vec<SplitComponent>| {
+                            comps
+                                .into_iter()
+                                .map(|comp| {
+                                    SplitComponent::<StackEdges>::new(
+                                        comp.edges,
+                                        comp.pole_a,
+                                        comp.pole_b,
+                                    )
+                                })
+                                .collect()
+                        };
+                        let mut next = U40_MAX - 2;
+                        let actual = combine_components_with_threads(
+                            convert(multi.clone()),
+                            convert(work.clone()),
+                            &mut next,
+                            threads,
+                        );
+                        assert_eq!(plain_component_parts(actual), expected);
+                        assert_eq!(next, expected_next);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -10249,13 +10987,13 @@ mod stack_tests {
         let types = classify_components_parallel(&input, 4, 10).0;
         let mut plain = input.clone();
         let mut packed = input;
-        let plain_types = merge_same_type_components_impl::<Vec<u64>, Vec<StackEdge>>(
+        let plain_types = merge_same_type_components_impl::<Vec<u64>, Vec<StackEdge>, false>(
             &mut plain,
             10,
             types.clone(),
             1,
         );
-        let packed_types = merge_same_type_components_impl::<PackedU40Column, Vec<StackEdge>>(
+        let packed_types = merge_same_type_components_impl::<PackedU40Column, Vec<StackEdge>, true>(
             &mut packed,
             10,
             types,
@@ -10649,6 +11387,679 @@ mod stack_tests {
         for edge in 0..sources.len() {
             assert_eq!(targets.get(edge * 2), NodeId(destinations[edge]));
             assert_eq!(targets.get(edge * 2 + 1), NodeId(sources[edge]));
+        }
+    }
+
+    struct SkeletonMappingOracle {
+        edge_count: usize,
+        skeleton_offsets: Vec<u64>,
+        mapping_offsets: Vec<u64>,
+        mapping: Vec<NodeId>,
+        num_nodes: Vec<u64>,
+        edges: Vec<(u64, u64, u64)>,
+    }
+
+    impl SkeletonMappingOracle {
+        // Simple reference version of the dense cache, numbering nodes in the order first seen
+        fn new<CE: ComponentEdges>(edge_count: usize, components: &[SplitComponent<CE>]) -> Self {
+            fn intern(local: &mut Vec<u64>, node: u64) -> u64 {
+                match local.iter().position(|&seen| seen == node) {
+                    Some(index) => index as u64,
+                    None => {
+                        local.push(node);
+                        local.len() as u64 - 1
+                    }
+                }
+            }
+            let mut oracle = Self {
+                edge_count,
+                skeleton_offsets: vec![0],
+                mapping_offsets: vec![0],
+                mapping: Vec::new(),
+                num_nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+            for component in components {
+                let mut local = Vec::new();
+                intern(&mut local, component.pole_a);
+                intern(&mut local, component.pole_b);
+                component.edges.for_each(|edge| {
+                    let src = intern(&mut local, edge.src);
+                    let dst = intern(&mut local, edge.dst);
+                    oracle.edges.push((src, dst, edge.eid));
+                });
+                oracle.num_nodes.push(local.len() as u64);
+                oracle.mapping.extend(local.into_iter().map(NodeId));
+                oracle.mapping_offsets.push(oracle.mapping.len() as u64);
+                oracle.skeleton_offsets.push(oracle.edges.len() as u64);
+            }
+            oracle
+        }
+
+        fn check(&self, tree: &SpqrTree) {
+            assert_eq!(tree.skeleton_offsets, self.skeleton_offsets);
+            assert_eq!(tree.node_mapping_offsets, self.mapping_offsets);
+            assert_eq!(tree.node_mapping, self.mapping);
+            assert_eq!(tree.skeleton_num_nodes, self.num_nodes);
+            assert_eq!(tree.skeleton_edges.len(), self.edges.len());
+            for (edge, &(src, dst, eid)) in tree.skeleton_edges.iter().zip(&self.edges) {
+                assert_eq!((edge.src, edge.dst), (NodeId(src), NodeId(dst)));
+                if (eid as usize) < self.edge_count {
+                    assert_eq!(edge.real_edge, EdgeId(eid));
+                    assert_eq!(edge.virtual_id, INVALID);
+                } else {
+                    assert_eq!(edge.real_edge, EdgeId::INVALID);
+                    assert!(edge.virtual_id == eid || edge.virtual_id == INVALID);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static INLINE_MAPPING_COVERAGE: std::cell::Cell<[usize; 4]> =
+            const { std::cell::Cell::new([0; 4]) };
+    }
+
+    fn record_inline_mapping_coverage<CE: ComponentEdges>(components: &[SplitComponent<CE>]) {
+        let large = |component: &SplitComponent<CE>| component.edges.len() > INLINE_SKELETON_EDGES;
+        let first = components.iter().position(large);
+        let last = components.iter().rposition(large);
+        INLINE_MAPPING_COVERAGE.with(|coverage| {
+            let mut counts = coverage.get();
+            counts[0] += 1;
+            if let (Some(first), Some(last)) = (first, last) {
+                let small_before = components[..first].iter().any(|c| !large(c));
+                let small_between = components[first..last].iter().any(|c| !large(c));
+                let small_after = components[last + 1..].iter().any(|c| !large(c));
+                counts[1] += usize::from(small_before && small_after);
+                counts[2] += usize::from(small_between);
+                counts[3] += usize::from(first != last);
+            }
+            coverage.set(counts);
+        });
+    }
+
+    /// Builds the same components with both dense and packed storage, in absolute and relative mode.
+    fn assemble_skeleton_mapping_variants<CE: ComponentEdges>(
+        node_count: usize,
+        edge_count: usize,
+        components: &[SplitComponent<CE>],
+        component_types: &[SpqrNodeType],
+        next_virtual: u64,
+    ) -> SpqrTree {
+        record_inline_mapping_coverage(components);
+        let oracle = SkeletonMappingOracle::new(edge_count, components);
+        let mut reference: Option<SpqrTree> = None;
+        for relative in [false, true] {
+            FORCE_RELATIVE_SKELETON_MAPPING.with(|forced| forced.set(relative));
+            let dense64 = assemble_spqr_tree_impl::<
+                Vec<u64>,
+                Vec<SkeletonEdge>,
+                Vec<NodeId>,
+                false,
+                false,
+                CE,
+            >(
+                node_count,
+                edge_count,
+                components.to_vec(),
+                component_types.to_vec(),
+                next_virtual,
+            )
+            .into_payload_tree()
+            .into_tree();
+            let dense40 = assemble_spqr_tree_impl::<
+                PackedU40Column,
+                Vec<SkeletonEdge>,
+                Vec<NodeId>,
+                false,
+                false,
+                CE,
+            >(
+                node_count,
+                edge_count,
+                components.to_vec(),
+                component_types.to_vec(),
+                next_virtual,
+            )
+            .into_payload_tree()
+            .into_tree();
+            let packed = assemble_spqr_tree_impl::<
+                PackedU40Column,
+                PackedSkeletonEdges,
+                PackedU40Column,
+                false,
+                false,
+                CE,
+            >(
+                node_count,
+                edge_count,
+                components.to_vec(),
+                component_types.to_vec(),
+                next_virtual,
+            )
+            .into_payload_tree()
+            .into_tree();
+            oracle.check(&dense64);
+            assert!(dense40 == dense64);
+            assert!(packed == dense64);
+            match &reference {
+                Some(tree) => assert!(*tree == dense64),
+                None => reference = Some(dense64),
+            }
+        }
+        FORCE_RELATIVE_SKELETON_MAPPING.with(|forced| forced.set(false));
+        reference.unwrap()
+    }
+
+    struct SkeletonMappingRng(u64);
+
+    impl SkeletonMappingRng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut value = self.0;
+            value ^= value >> 33;
+            value = value.wrapping_mul(0xff51afd7ed558ccd);
+            value ^ (value >> 33)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+
+        fn shuffle<T>(&mut self, values: &mut [T]) {
+            for index in (1..values.len()).rev() {
+                values.swap(index, self.below(index + 1));
+            }
+        }
+    }
+
+    /// Tree shaped split components of the given sizes. Each virtual id appears twice.
+    fn synthetic_skeleton_components(
+        rng: &mut SkeletonMappingRng,
+        sizes: &[usize],
+        node_count: usize,
+    ) -> (Vec<SplitComponent>, Vec<SpqrNodeType>, usize, u64) {
+        let count = sizes.len();
+        let mut parent = vec![usize::MAX; count];
+        let mut links = vec![0usize; count];
+        for child in 1..count {
+            let capacity = |node: usize, links: &[usize]| {
+                let parent_link = usize::from(node > 0);
+                sizes[node].saturating_sub(parent_link) > links[node] - parent_link
+            };
+            let recent = child.saturating_sub(16);
+            let mut chosen = None;
+            for _ in 0..8 {
+                let candidate = recent + rng.below(child - recent);
+                if capacity(candidate, &links) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let chosen = chosen
+                .or_else(|| (0..child).rev().find(|&node| capacity(node, &links)))
+                .unwrap_or(child - 1);
+            parent[child] = chosen;
+            links[chosen] += 1;
+            links[child] += 1;
+        }
+        let real_counts = (0..count)
+            .map(|index| sizes[index].max(links[index]).max(1) - links[index])
+            .collect::<Vec<_>>();
+        let edge_count = real_counts.iter().sum::<usize>();
+        let mut real_ids = (0..edge_count as u64).collect::<Vec<_>>();
+        rng.shuffle(&mut real_ids);
+        let mut real_ids = real_ids.into_iter();
+
+        let mut poles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let a = rng.below(node_count) as u64;
+            let mut b = rng.below(node_count) as u64;
+            if node_count > 1 && b == a {
+                b = (a + 1) % node_count as u64;
+            }
+            poles.push((a, b));
+        }
+        let mut edges = vec![Vec::new(); count];
+        for child in 1..count {
+            let vid = edge_count as u64 + child as u64 - 1;
+            let (a, b) = poles[child];
+            edges[child].push(StackEdge { src: a, dst: b, eid: vid });
+            edges[parent[child]].push(StackEdge { src: b, dst: a, eid: vid });
+        }
+        for index in 0..count {
+            let (a, b) = poles[index];
+            let style = rng.below(4);
+            let mut previous = a;
+            for step in 0..real_counts[index] {
+                let (src, dst) = match style {
+                    // bond where every endpoint is a pole
+                    0 => (a, b),
+                    // path from one pole to the other
+                    1 => {
+                        let next = if step + 1 == real_counts[index] {
+                            b
+                        } else {
+                            rng.below(node_count) as u64
+                        };
+                        let edge = (previous, next);
+                        previous = next;
+                        edge
+                    }
+                    // new endpoints where possible
+                    2 => (rng.below(node_count) as u64, rng.below(node_count) as u64),
+                    // mostly repeated endpoints in the component
+                    _ => {
+                        let pick = |rng: &mut SkeletonMappingRng| match rng.below(3) {
+                            0 => a,
+                            1 => b,
+                            _ => rng.below(node_count) as u64,
+                        };
+                        (pick(rng), pick(rng))
+                    }
+                };
+                edges[index].push(StackEdge {
+                    src,
+                    dst,
+                    eid: real_ids.next().unwrap(),
+                });
+            }
+            rng.shuffle(&mut edges[index]);
+        }
+        let types = (0..count)
+            .map(|_| match rng.below(3) {
+                0 => SpqrNodeType::S,
+                1 => SpqrNodeType::P,
+                _ => SpqrNodeType::R,
+            })
+            .collect();
+        let components = edges
+            .into_iter()
+            .zip(poles)
+            .map(|(edges, (a, b))| SplitComponent::new(edges, a, b))
+            .collect();
+        let next_virtual = edge_count as u64 + count.saturating_sub(1) as u64;
+        (components, types, edge_count, next_virtual)
+    }
+
+    fn check_synthetic_skeleton_mapping(
+        rng: &mut SkeletonMappingRng,
+        sizes: &[usize],
+        node_count: usize,
+    ) {
+        let (components, types, edge_count, next_virtual) =
+            synthetic_skeleton_components(rng, sizes, node_count);
+        let plain = assemble_skeleton_mapping_variants(
+            node_count,
+            edge_count,
+            &components,
+            &types,
+            next_virtual,
+        );
+        let packed_edges = components
+            .iter()
+            .map(|component| SplitComponent::<StackEdges>::new(
+                component.edges.clone(),
+                component.pole_a,
+                component.pole_b,
+            ))
+            .collect::<Vec<_>>();
+        assert!(packed_edges
+            .iter()
+            .all(|component| matches!(component.edges, StackEdges::Packed(_))));
+        let stack = assemble_skeleton_mapping_variants(
+            node_count,
+            edge_count,
+            &packed_edges,
+            &types,
+            next_virtual,
+        );
+        assert!(stack == plain);
+        let plain_edges = components
+            .iter()
+            .map(|component| SplitComponent {
+                edges: StackEdges::Plain(component.edges.clone()),
+                pole_a: component.pole_a,
+                pole_b: component.pole_b,
+            })
+            .collect::<Vec<_>>();
+        let unpacked = assemble_skeleton_mapping_variants(
+            node_count,
+            edge_count,
+            &plain_edges,
+            &types,
+            next_virtual,
+        );
+        assert!(unpacked == plain);
+    }
+
+    #[test]
+    fn inline_skeleton_mapping_matches_dense_reference_on_mixed_sizes() {
+        let mut rng = SkeletonMappingRng(0x5eed_1a7e_c0de_0001);
+        let fixed: [&[usize]; 12] = [
+            &[1],
+            &[4],
+            &[5],
+            &[2, 3, 4, 1, 3, 7, 4, 3, 2, 12, 3, 4, 4],
+            &[9, 3, 4, 2, 4, 3, 1, 2],
+            &[3, 4, 2, 4, 3, 1, 2, 10],
+            &[4, 5, 4, 5, 4],
+            &[5, 4, 5, 4, 5],
+            &[3, 3, 3, 3, 6, 6, 6, 3, 3, 3],
+            &[4, 4, 4, 4, 4, 4, 4, 4],
+            &[8, 9, 10, 11, 12, 13],
+            &[2, 2, 40, 2, 2, 2, 40, 2, 2],
+        ];
+        for node_count in [3usize, 10, 37, 1000, 100_000] {
+            for sizes in fixed {
+                check_synthetic_skeleton_mapping(&mut rng, sizes, node_count);
+            }
+            for round in 0..24 {
+                let large_per_mille = [0, 30, 300, 700, 1000][round % 5];
+                let count = 1 + rng.below(if round % 3 == 0 { 300 } else { 40 });
+                let sizes = (0..count)
+                    .map(|_| {
+                        if rng.below(1000) < large_per_mille {
+                            let span = if rng.below(8) == 0 { 60 } else { 8 };
+                            5 + rng.below(span)
+                        } else {
+                            1 + rng.below(4)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                check_synthetic_skeleton_mapping(&mut rng, &sizes, node_count);
+            }
+        }
+        let coverage = INLINE_MAPPING_COVERAGE.with(|coverage| coverage.get());
+        assert!(coverage[1] > 50, "{coverage:?}");
+        assert!(coverage[2] > 50, "{coverage:?}");
+        assert!(coverage[3] > 50, "{coverage:?}");
+    }
+
+    #[test]
+    fn inline_skeleton_mapping_keeps_ten_distinct_small_endpoints() {
+        let edges = vec![
+            StackEdge { src: 2, dst: 3, eid: 0 },
+            StackEdge { src: 4, dst: 5, eid: 1 },
+            StackEdge { src: 6, dst: 7, eid: 2 },
+            StackEdge { src: 8, dst: 9, eid: 4 },
+        ];
+        let large = vec![
+            StackEdge { src: 9, dst: 0, eid: 3 },
+            StackEdge { src: 0, dst: 1, eid: 5 },
+            StackEdge { src: 1, dst: 2, eid: 6 },
+            StackEdge { src: 2, dst: 9, eid: 7 },
+            StackEdge { src: 9, dst: 8, eid: 4 },
+        ];
+        let tail = vec![
+            StackEdge { src: 8, dst: 9, eid: 8 },
+            StackEdge { src: 8, dst: 9, eid: 9 },
+            StackEdge { src: 8, dst: 9, eid: 10 },
+        ];
+        let components = vec![
+            SplitComponent::<Vec<StackEdge>>::new(edges, 0, 1),
+            SplitComponent::new(large, 9, 0),
+            SplitComponent::new(tail, 9, 8),
+        ];
+        let types = vec![SpqrNodeType::R, SpqrNodeType::R, SpqrNodeType::P];
+        let tree = assemble_skeleton_mapping_variants(10, 4, &components, &types, 11);
+        assert_eq!(tree.skeleton_num_nodes, vec![10, 5, 2]);
+        assert_eq!(&tree.node_mapping[..10], &(0..10).map(NodeId).collect::<Vec<_>>()[..]);
+    }
+
+    struct InlineMappingParityAssembly;
+
+    impl TreeAssembly for InlineMappingParityAssembly {
+        type Tree = SpqrTree;
+
+        fn from_tree(tree: SpqrTree) -> Self::Tree {
+            tree
+        }
+
+        fn assemble<CE: ComponentEdges>(
+            node_count: usize,
+            edge_count: usize,
+            components: Vec<SplitComponent<CE>>,
+            component_types: Vec<SpqrNodeType>,
+            next_virtual: u64,
+            _track_edge_mapping: bool,
+        ) -> Self::Tree {
+            assemble_skeleton_mapping_variants(
+                node_count,
+                edge_count,
+                &components,
+                &component_types,
+                next_virtual,
+            )
+        }
+
+        fn counts(tree: &Self::Tree) -> (usize, usize, usize, usize) {
+            (tree.len(), tree.children.len(), tree.skeleton_edges.len(), 0)
+        }
+    }
+
+    /// A ring of gadgets with bonds, triangles, wheels, long paths and parallel bundles in one block.
+    fn skeleton_gadget_ring(rng: &mut SkeletonMappingRng, gadgets: usize, shuffle: bool) -> Graph {
+        let mut src = Vec::new();
+        let mut dst = Vec::new();
+        let mut next_node = gadgets as u64;
+        let mut fresh = || {
+            next_node += 1;
+            next_node - 1
+        };
+        for gadget in 0..gadgets {
+            let a = gadget as u64;
+            let b = ((gadget + 1) % gadgets) as u64;
+            let mut edge = |x: u64, y: u64| {
+                src.push(x);
+                dst.push(y);
+            };
+            match rng.below(7) {
+                0 => edge(a, b),
+                1 => {
+                    for _ in 0..2 + rng.below(4) {
+                        edge(a, b);
+                    }
+                }
+                2 => {
+                    let x = fresh();
+                    edge(a, x);
+                    edge(x, b);
+                    edge(a, b);
+                }
+                3 => {
+                    let center = fresh();
+                    let rim = (0..4 + rng.below(6)).map(|_| fresh()).collect::<Vec<_>>();
+                    for (index, &node) in rim.iter().enumerate() {
+                        edge(center, node);
+                        edge(node, rim[(index + 1) % rim.len()]);
+                    }
+                    edge(a, rim[0]);
+                    edge(b, rim[rim.len() / 2]);
+                    edge(a, center);
+                    edge(b, rim[1]);
+                }
+                4 => {
+                    let mut previous = a;
+                    for _ in 0..3 + rng.below(8) {
+                        let next = fresh();
+                        edge(previous, next);
+                        previous = next;
+                    }
+                    edge(previous, b);
+                    edge(a, b);
+                }
+                5 => {
+                    for _ in 0..2 + rng.below(6) {
+                        let x = fresh();
+                        edge(a, x);
+                        edge(x, b);
+                    }
+                }
+                _ => {
+                    let x = fresh();
+                    let y = fresh();
+                    for (p, q) in [(a, x), (a, y), (a, b), (x, y), (x, b), (y, b)] {
+                        edge(p, q);
+                    }
+                    if rng.below(2) == 0 {
+                        edge(x, y);
+                    }
+                }
+            }
+        }
+        let node_count = next_node as usize;
+        if shuffle {
+            let mut labels = (0..node_count as u64).collect::<Vec<_>>();
+            rng.shuffle(&mut labels);
+            for node in src.iter_mut().chain(dst.iter_mut()) {
+                *node = labels[*node as usize];
+            }
+            let mut order = (0..src.len()).collect::<Vec<_>>();
+            rng.shuffle(&mut order);
+            let reordered_src = order.iter().map(|&index| src[index]).collect::<Vec<_>>();
+            let reordered_dst = order.iter().map(|&index| dst[index]).collect::<Vec<_>>();
+            src = reordered_src;
+            dst = reordered_dst;
+        }
+        Graph::from_edge_arrays(node_count, &src, &dst)
+    }
+
+    #[test]
+    fn inline_skeleton_mapping_matches_dense_payload_after_merge() {
+        let mut rng = SkeletonMappingRng(0x1a7e_5ca1_ab1e_0002);
+        let run = |graph: &Graph| {
+            let self_loops = vec![false; graph.num_edges()];
+            for mode in [MultiEdgeMode::General, MultiEdgeMode::Bounded] {
+                let mut view = GraphRef(graph);
+                let plain = build_spqr_tree_filtered_view_impl::<
+                    _,
+                    InlineMappingParityAssembly,
+                    Vec<StackEdge>,
+                    Vec<u64>,
+                >(&mut view, SelfLoopFlags::from_slice(&self_loops), None, mode, false);
+                let mut view = GraphRef(graph);
+                let stack = build_spqr_tree_filtered_view_impl::<
+                    _,
+                    InlineMappingParityAssembly,
+                    StackEdges,
+                    PackedU40Column,
+                >(&mut view, SelfLoopFlags::from_slice(&self_loops), None, mode, false);
+                assert!(plain == stack);
+                let mut view = GraphRef(graph);
+                let payload = build_spqr_tree_filtered_view_impl::<
+                    _,
+                    PayloadTreeAssembly,
+                    Vec<StackEdge>,
+                    Vec<u64>,
+                >(&mut view, SelfLoopFlags::from_slice(&self_loops), None, mode, false);
+                // fast paths return before assembly, so normalize them the same way
+                let expected = PayloadTreeAssembly::from_tree(plain).into_tree();
+                assert!(payload.into_tree() == expected);
+            }
+        };
+        INLINE_MAPPING_COVERAGE.with(|coverage| coverage.set([0; 4]));
+        for round in 0..48 {
+            let gadgets = 3 + rng.below(if round % 4 == 0 { 120 } else { 24 });
+            run(&skeleton_gadget_ring(&mut rng, gadgets, round % 2 == 1));
+        }
+        for _ in 0..64 {
+            let nodes = 4 + rng.below(16);
+            let mut src = Vec::new();
+            let mut dst = Vec::new();
+            for node in 0..nodes {
+                src.push(node as u64);
+                dst.push(((node + 1) % nodes) as u64);
+            }
+            for _ in 0..rng.below(2 * nodes) {
+                let a = rng.below(nodes) as u64;
+                let b = rng.below(nodes) as u64;
+                if a != b {
+                    src.push(a);
+                    dst.push(b);
+                }
+            }
+            run(&Graph::from_edge_arrays(nodes, &src, &dst));
+        }
+        let coverage = INLINE_MAPPING_COVERAGE.with(|coverage| coverage.get());
+        assert!(coverage[1] > 20, "{coverage:?}");
+        assert!(coverage[2] > 20, "{coverage:?}");
+    }
+}
+
+#[cfg(test)]
+mod packed_component_owner_tests {
+    use super::*;
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn owner_encoding_preserves_boundary_ids_and_self_pairs() {
+        let maximum = PackedComponentOwners::MAX_COMPONENTS - 1;
+        for a in [0, 1, (1u64 << 32) - 1, 1u64 << 32, maximum] {
+            for b in [0, 1, (1u64 << 32) - 1, 1u64 << 32, maximum] {
+                let mut owners = PackedComponentOwners::empty(2);
+                assert_eq!(owners.neighbor(0, a as usize), None);
+                assert!(owners.record(0, a));
+                assert_eq!(owners.neighbor(0, a as usize), None);
+                assert!(owners.record(0, b));
+                assert_eq!(owners.neighbor(0, a as usize), Some(b as usize));
+                assert_eq!(owners.neighbor(0, b as usize), Some(a as usize));
+                assert!(!owners.record(0, 0));
+                owners.replace_incidence(0, a as usize, 0);
+                assert_eq!(owners.neighbor(0, 0), Some(b as usize));
+                owners.replace_incidence(0, b as usize, maximum as usize);
+                assert_eq!(owners.neighbor(0, 0), Some(maximum as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn owner_merge_preserves_full_components_with_holes_singletons_and_duplicates() {
+        let mut seed = 42u64;
+        for case in 0..5000 {
+            let size = (next(&mut seed) % 25 + 1) as usize;
+            let virtual_count = (next(&mut seed) % 70) as usize;
+            let m = 100u64;
+            let mut comps: Vec<SplitComponent<Vec<StackEdge>>> = (0..size).map(|i| {
+                SplitComponent {
+                    edges: vec![StackEdge { src: i as u64, dst: 0, eid: i as u64 }],
+                    pole_a: i as u64,
+                    pole_b: 0,
+                }
+            }).collect();
+            let ctype: Vec<_> = (0..size).map(|_| match next(&mut seed) % 3 {
+                0 => SpqrNodeType::S,
+                1 => SpqrNodeType::P,
+                _ => SpqrNodeType::R,
+            }).collect();
+            for id in 0..virtual_count {
+                let copies = if case % 17 == 0 { next(&mut seed) % 4 } else { next(&mut seed) % 3 };
+                for _ in 0..copies {
+                    let owner = (next(&mut seed) % size as u64) as usize;
+                    comps[owner].edges.push(StackEdge {
+                        src: (next(&mut seed) % size as u64),
+                        dst: (next(&mut seed) % size as u64),
+                        eid: m + id as u64,
+                    });
+                }
+            }
+            let mut reference = comps.clone();
+            let expected = merge_same_type_components_impl::<PackedU40Column, Vec<StackEdge>, false>(
+                &mut reference, m as usize, ctype.clone(), virtual_count);
+            let actual = merge_same_type_components_impl::<PackedU40Column, Vec<StackEdge>, true>(
+                &mut comps, m as usize, ctype, virtual_count);
+            assert_eq!(actual, expected, "type ordering in case {case}");
+            assert_eq!(comps, reference, "complete components in case {case}");
         }
     }
 }

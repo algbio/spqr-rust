@@ -3,7 +3,7 @@
 use super::ffi::{SpCompressHandle,SpCompressLogicalPlanView};
 use super::logical_plan64::{LogicalPlan,LogicalSkeletonEdge,LogicalSkeletonScratch};
 use super::logical_plan64::native_rigid_reader::{NativeRigidReader,NativeRigidEdge};
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 /// Packs rows of two u64 into a flat u64 list in the same buffer, then gives back unused space.
 pub(super) fn pack_endpoints(input:Vec<[u64;2]>)->Option<Vec<u64>>{
@@ -18,7 +18,72 @@ pub(super) fn pack_endpoints(input:Vec<[u64;2]>)->Option<Vec<u64>>{
     words.truncate(count);words.shrink_to_fit();Some(words)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpCompressInputEndpoint64 {
+    source: u32,
+    target: u32,
+}
+
+pub(super) struct BorrowedInputEndpoints64 {
+    rows: NonNull<SpCompressInputEndpoint64>,
+    len: usize,
+}
+
+// the handle keeps these rows set and unchanged until all readers and the plan are dropped
+unsafe impl Send for BorrowedInputEndpoints64 {}
+unsafe impl Sync for BorrowedInputEndpoints64 {}
+
+impl BorrowedInputEndpoints64 {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+pub(super) enum LogicalInputEndpoints64 {
+    Owned(Vec<u64>),
+    Borrowed(BorrowedInputEndpoints64),
+}
+
+impl LogicalInputEndpoints64 {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Owned(rows) => rows.len(),
+            Self::Borrowed(rows) => rows.len(),
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Owned(rows) => (rows.capacity() * std::mem::size_of::<u64>()) as u64,
+            Self::Borrowed(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<[u32; 2]> {
+        match self {
+            Self::Owned(rows) => {
+                let packed = *rows.get(index)?;
+                Some([packed as u32, (packed >> 32) as u32])
+            }
+            Self::Borrowed(rows) if index < rows.len => {
+                // Safe because the FFI handle keeps this range alive and unchanged
+                let row = unsafe { rows.rows.as_ptr().add(index).read() };
+                Some([row.source, row.target])
+            }
+            Self::Borrowed(_) => None,
+        }
+    }
+}
+
 pub struct SpCompressLogicalPlan64 { plan:LogicalPlan }
+
+/// Turns a pointer from one of the constructors back into a plan (tests only).
+#[cfg(test)]
+pub(super) unsafe fn into_plan_for_test(p:*mut SpCompressLogicalPlan64)->LogicalPlan{
+    Box::from_raw(p).plan
+}
 pub struct SpCompressLogicalReader64 { scratch:LogicalSkeletonScratch }
 pub struct SpCompressNativeRigidReader64 { plan:*const SpCompressLogicalPlan64,reader:NativeRigidReader }
 #[repr(C)]
@@ -49,9 +114,49 @@ fn empty_skeleton()->SpCompressLogicalSkeletonView64{
 #[no_mangle]
 pub unsafe extern "C" fn sp_compress_handle_into_logical_plan_ffi_u64(h:*mut SpCompressHandle)->*mut SpCompressLogicalPlan64{
     if h.is_null(){return ptr::null_mut();}
-    let SpCompressHandle::WideWithSpqr(result)=*Box::from_raw(h) else{return ptr::null_mut();};
-    let Some(plan)=LogicalPlan::from_result(result) else{return ptr::null_mut();};
+    let plan=match *Box::from_raw(h){
+        SpCompressHandle::WideWithSpqr(result)=>LogicalPlan::from_result(result),
+        SpCompressHandle::WideQueryPackedCore(result)=>LogicalPlan::from_packed_query_result(result),
+        _=>None,
+    };
+    let Some(plan)=plan else{return ptr::null_mut();};
     Box::into_raw(Box::new(SpCompressLogicalPlan64{plan}))
+}
+
+/// Like the call above, but borrows the caller's checked endpoints, in input edge order.
+/// # Safety
+/// The endpoints must stay unchanged until the compressed tree is freed. The handle is always freed.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_handle_into_borrowed_logical_plan_ffi_u64(
+    handle: *mut SpCompressHandle,
+    rows: *const SpCompressInputEndpoint64,
+    row_count: u64,
+) -> *mut SpCompressLogicalPlan64 {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    // free the handle on every path, even with bad rows
+    let handle = *Box::from_raw(handle);
+    let (Some(rows), Ok(len)) = (NonNull::new(rows.cast_mut()), usize::try_from(row_count)) else {
+        return ptr::null_mut();
+    };
+    if rows.as_ptr().align_offset(std::mem::align_of::<SpCompressInputEndpoint64>()) != 0
+        || len > isize::MAX as usize / std::mem::size_of::<SpCompressInputEndpoint64>()
+    {
+        return ptr::null_mut();
+    }
+    let endpoints = BorrowedInputEndpoints64 { rows, len };
+    let plan = match handle {
+        SpCompressHandle::WideWithSpqr(result) => LogicalPlan::from_borrowed_endpoints(result, endpoints),
+        SpCompressHandle::WideQueryPackedCore(result) => {
+            LogicalPlan::from_borrowed_packed_query_endpoints(result, endpoints)
+        }
+        _ => None,
+    };
+    let Some(plan) = plan else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(SpCompressLogicalPlan64 { plan }))
 }
 
 #[no_mangle]

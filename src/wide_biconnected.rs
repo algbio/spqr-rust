@@ -1,4 +1,5 @@
-//! Biconnected blocks for graphs whose node and edge IDs use u64.
+//! Biconnected blocks for graphs with u64 node and edge ids.
+//! Set `BF_SPQR_SERIAL_PACKED_CSR=1` to use smaller serial edge ids.
 
 use crate::spqr_thread_count;
 use std::ops::Range;
@@ -297,11 +298,15 @@ impl IdVec {
 enum DenseU40 {
     Plain(Vec<u64>),
     Packed(PackedU40),
+    U32(Vec<u32>),
 }
 
 impl DenseU40 {
     fn zeroed(len: usize) -> Self {
-        if len as u64 <= DFS_PACKED_MAX {
+        // discovery ranks are 1..=n, and zero means unvisited
+        if len as u64 <= u32::MAX as u64 {
+            Self::U32(vec![0; len])
+        } else if len as u64 <= DFS_PACKED_MAX {
             Self::Packed(PackedU40::with_len(len))
         } else {
             Self::Plain(vec![0; len])
@@ -324,6 +329,7 @@ impl DenseU40 {
         match self {
             Self::Plain(values) => values[index],
             Self::Packed(values) => values.get(index),
+            Self::U32(values) => values[index] as u64,
         }
     }
 
@@ -332,6 +338,10 @@ impl DenseU40 {
         match self {
             Self::Plain(values) => values[index] = value,
             Self::Packed(values) => values.set(index, value),
+            Self::U32(values) => {
+                debug_assert!(value <= u32::MAX as u64);
+                values[index] = value as u32;
+            }
         }
     }
 }
@@ -339,6 +349,7 @@ impl DenseU40 {
 #[derive(Clone, Copy, Debug)]
 enum EdgeColumn<'a> {
     Plain(&'a [u64]),
+    U32(&'a [u32]),
     Packed { low: &'a [u32], high: &'a [u8] },
 }
 
@@ -347,6 +358,7 @@ impl EdgeColumn<'_> {
     fn len(self) -> usize {
         match self {
             Self::Plain(values) => values.len(),
+            Self::U32(values) => values.len(),
             Self::Packed { low, high } => low.len().min(high.len()),
         }
     }
@@ -355,6 +367,7 @@ impl EdgeColumn<'_> {
     fn get(self, index: usize) -> u64 {
         match self {
             Self::Plain(values) => values[index],
+            Self::U32(values) => values[index] as u64,
             Self::Packed { low, high } => low[index] as u64 | ((high[index] as u64) << 32),
         }
     }
@@ -379,6 +392,56 @@ enum CsrColumn {
 }
 
 impl CsrColumn {
+    fn zeroed_serial(len: usize, edge_count: usize) -> Self {
+        let maximum_edge = edge_count.saturating_sub(1) as u64;
+        if maximum_edge <= u32::MAX as u64 {
+            Self::Atomic32((0..len).map(|_| AtomicU32::new(0)).collect())
+        } else if maximum_edge <= CSR_PACKED_MAX {
+            Self::AtomicPacked {
+                low: (0..len).map(|_| AtomicU32::new(0)).collect(),
+                high: (0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            }
+        } else {
+            Self::Plain(vec![0; len])
+        }
+    }
+
+    // pick the layout once, so each fill loop does plain writes
+    fn fill_serial(
+        &mut self,
+        num_nodes: u64,
+        offsets: &mut [u64],
+        src: EdgeColumn<'_>,
+        dst: EdgeColumn<'_>,
+    ) -> Result<(), WideBCTreeError> {
+        match self {
+            Self::Plain(values) => {
+                fill_serial_adjacency(num_nodes, offsets, src, dst, |index, edge| {
+                    values[index] = edge;
+                })
+            }
+            Self::Atomic32(values) => {
+                fill_serial_adjacency(num_nodes, offsets, src, dst, |index, edge| {
+                    write_serial_u32(values, index, edge);
+                })
+            }
+            Self::AtomicPacked { low, high } => {
+                fill_serial_adjacency(num_nodes, offsets, src, dst, |index, edge| {
+                    write_serial_packed(low, high, index, edge);
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn write_serial(&mut self, index: usize, value: u64) {
+        match self {
+            Self::Plain(values) => values[index] = value,
+            Self::Atomic32(values) => write_serial_u32(values, index, value),
+            Self::AtomicPacked { low, high } => write_serial_packed(low, high, index, value),
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         match self {
@@ -537,6 +600,16 @@ impl<'a> WideCsrGraph<'a> {
         )
     }
 
+    pub(crate) fn from_u32_edge_arrays(
+        num_nodes: u64,
+        src: &'a [u32],
+        dst: &'a [u32],
+        workers: usize,
+    ) -> Result<Self, WideBCTreeError> {
+        let workers = csr_worker_count(src.len(), workers);
+        Self::from_columns(num_nodes, EdgeColumn::U32(src), EdgeColumn::U32(dst), workers)
+    }
+
     pub(crate) fn from_packed_edge_arrays(
         num_nodes: u64,
         src_low: &'a [u32],
@@ -602,6 +675,10 @@ impl<'a> WideCsrGraph<'a> {
     }
 
     fn sort_adjacency_by_edge_id(&mut self, workers: usize) {
+        // one worker always uses the serial fill, which keeps edges in input order per row
+        if workers <= 1 {
+            return;
+        }
         self.edge_ids
             .sort_adjacency(&self.offsets, self.num_nodes as usize, workers);
     }
@@ -630,6 +707,18 @@ impl<'a> WideCsrGraph<'a> {
         node_count: usize,
         src: EdgeColumn<'a>,
         dst: EdgeColumn<'a>,
+    ) -> Result<Self, WideBCTreeError> {
+        let packed = std::env::var_os("BF_SPQR_SERIAL_PACKED_CSR")
+            .is_some_and(|value| value == "1");
+        Self::from_edge_arrays_serial_with_packing(num_nodes, node_count, src, dst, packed)
+    }
+
+    fn from_edge_arrays_serial_with_packing(
+        num_nodes: u64,
+        node_count: usize,
+        src: EdgeColumn<'a>,
+        dst: EdgeColumn<'a>,
+        packed: bool,
     ) -> Result<Self, WideBCTreeError> {
         let offset_len = node_count
             .checked_add(1)
@@ -661,28 +750,22 @@ impl<'a> WideCsrGraph<'a> {
 
         let adjacency_len =
             usize::try_from(offsets[node_count]).map_err(|_| WideBCTreeError::TooManyIncidences)?;
-        let mut edge_ids = vec![0u64; adjacency_len];
-        let mut next = offsets[..node_count].to_vec();
+        let mut edge_ids = if packed {
+            CsrColumn::zeroed_serial(adjacency_len, src.len())
+        } else {
+            CsrColumn::Plain(vec![0; adjacency_len])
+        };
 
-        for edge_idx in 0..src.len() {
-            let u = src.get(edge_idx);
-            let v = dst.get(edge_idx);
-            let edge = edge_idx as u64;
-            let u_idx = checked_node_index(num_nodes, edge, u)?;
-            let v_idx = checked_node_index(num_nodes, edge, v)?;
-            if u_idx == v_idx {
-                continue;
-            }
-            write_adjacency(&mut next, &mut edge_ids, u_idx, edge);
-            write_adjacency(&mut next, &mut edge_ids, v_idx, edge);
-        }
-        drop(next);
+        edge_ids.fill_serial(num_nodes, &mut offsets, src, dst)?;
+        // each cursor now holds its row's end, shift right to get the row starts back
+        offsets.copy_within(..node_count, 1);
+        offsets[0] = 0;
 
         let offsets = DenseU40::from_offsets(offsets);
         Ok(Self {
             num_nodes,
             offsets,
-            edge_ids: CsrColumn::Plain(edge_ids),
+            edge_ids,
             src,
             dst,
         })
@@ -1168,10 +1251,60 @@ fn checked_node_index(num_nodes: u64, edge: u64, node: u64) -> Result<usize, Wid
     usize::try_from(node).map_err(|_| WideBCTreeError::NodeCountTooLarge)
 }
 
-fn write_adjacency(next: &mut [u64], edge_ids: &mut [u64], node: usize, edge: u64) {
+fn fill_serial_adjacency<F>(
+    num_nodes: u64,
+    offsets: &mut [u64],
+    src: EdgeColumn<'_>,
+    dst: EdgeColumn<'_>,
+    mut write: F,
+) -> Result<(), WideBCTreeError>
+where
+    F: FnMut(usize, u64),
+{
+    for edge_idx in 0..src.len() {
+        let u = src.get(edge_idx);
+        let v = dst.get(edge_idx);
+        let edge = edge_idx as u64;
+        let u_idx = checked_node_index(num_nodes, edge, u)?;
+        let v_idx = checked_node_index(num_nodes, edge, v)?;
+        if u_idx == v_idx {
+            continue;
+        }
+        write_adjacency(offsets, &mut write, u_idx, edge);
+        write_adjacency(offsets, &mut write, v_idx, edge);
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_adjacency<F>(next: &mut [u64], write: &mut F, node: usize, edge: u64)
+where
+    F: FnMut(usize, u64),
+{
     let index = usize::try_from(next[node]).expect("CSR offset exceeds usize");
-    edge_ids[index] = edge;
+    write(index, edge);
     next[node] += 1;
+}
+
+#[inline]
+fn write_serial_u32(values: &mut [AtomicU32], index: usize, edge: u64) {
+    debug_assert!(edge <= u32::MAX as u64);
+    *values[index].get_mut() = edge as u32;
+}
+
+// each slot is written once, so high bits only need setting for ids >= 2^32
+#[inline]
+fn write_serial_packed(
+    low: &mut [AtomicU32],
+    high: &mut [AtomicU64],
+    index: usize,
+    edge: u64,
+) {
+    debug_assert!(edge <= CSR_PACKED_MAX);
+    *low[index].get_mut() = edge as u32;
+    if edge > u32::MAX as u64 {
+        *high[index / 64].get_mut() |= 1u64 << (index % 64);
+    }
 }
 
 fn write_atomic_adjacency(cursors: &[AtomicU64], edge_ids: &[AtomicU32], node: usize, edge: u64) {
@@ -1250,6 +1383,13 @@ pub struct WideBCTree {
 }
 
 impl WideBCTree {
+    pub(crate) fn release_block_memberships(&mut self) {
+        self.block_nodes_flat = None;
+        self.block_edges_flat = IdVec::new(false);
+        self.identity_node_prefix = 0;
+        self.identity_edge_prefix = 0;
+    }
+
     pub fn build(graph: &WideCsrGraph<'_>) -> Self {
         Self::build_with_storage(graph, false, true, false, false)
     }
@@ -1302,6 +1442,24 @@ impl WideBCTree {
     ) -> Result<Self, WideBCTreeError> {
         let graph = WideCsrGraph::from_edge_arrays_ordered(num_nodes, src, dst)?;
         Ok(Self::build_with_storage(&graph, false, true, true, false))
+    }
+
+    pub(crate) fn from_u32_edge_arrays(
+        num_nodes: u64,
+        src: &[u32],
+        dst: &[u32],
+        workers: usize,
+        compact: bool,
+        ordered: bool,
+        cyclic: bool,
+    ) -> Result<Self, WideBCTreeError> {
+        let mut graph = WideCsrGraph::from_u32_edge_arrays(num_nodes, src, dst, workers)?;
+        if ordered {
+            graph.sort_adjacency_by_edge_id(csr_worker_count(src.len(), workers));
+        }
+        // Endpoints are stored as u32. Edge positions and output stay 64 bit
+        let packed = num_nodes <= DFS_PACKED_MAX && graph.num_edges() <= DFS_PACKED_MAX;
+        Ok(Self::build_with_storage(&graph, packed, !compact, ordered, cyclic))
     }
 
     pub(crate) fn from_packed_edge_arrays(
@@ -2094,7 +2252,7 @@ impl<'graph, 'edges> WideBCTreeBuilder<'graph, 'edges> {
 #[cfg(test)]
 mod tests {
     mod cyclic_identity_regression {
-        include!("../tests/wide_cyclic_identity_regression.rs");
+        include!("wide_cyclic_identity_regression.rs");
     }
     use super::*;
 
@@ -2166,6 +2324,63 @@ mod tests {
         assert_eq!(tree.block_nodes(0).len(), 3);
         assert_eq!(tree.block_edges(0), &[2, 1, 0]);
         assert_eq!(edge_sets(&tree), vec![vec![0, 1, 2]]);
+    }
+
+    #[test]
+    fn u32_endpoints_preserve_packed_block_order() {
+        let mut state = 0x0e32_1d40_5eed_u64;
+        for fixture in 0..128 {
+            let node_count = 1 + (random_u64(&mut state) % 12);
+            let edge_count = if fixture == 0 { 0 } else { random_u64(&mut state) % 48 };
+            let src: Vec<u32> = (0..edge_count)
+                .map(|_| (random_u64(&mut state) % node_count) as u32).collect();
+            let dst: Vec<u32> = (0..edge_count)
+                .map(|_| (random_u64(&mut state) % node_count) as u32).collect();
+            let high = vec![0u8; src.len()];
+            for (compact, ordered, cyclic) in [
+                (false, false, false), (false, true, false),
+                (true, false, false), (true, false, true),
+            ] {
+                let narrow = WideBCTree::from_u32_edge_arrays(
+                    node_count, &src, &dst, 4, compact, ordered, cyclic,
+                ).unwrap();
+                let packed = if cyclic {
+                    WideBCTree::from_packed_edge_arrays_cyclic_compact(
+                        node_count, &src, &high, &dst, &high, 4)
+                } else if ordered {
+                    WideBCTree::from_packed_edge_arrays_ordered(
+                        node_count, &src, &high, &dst, &high, 4)
+                } else if compact {
+                    WideBCTree::from_packed_edge_arrays_compact(
+                        node_count, &src, &high, &dst, &high, 4)
+                } else {
+                    WideBCTree::from_packed_edge_arrays(
+                        node_count, &src, &high, &dst, &high, 4)
+                }.unwrap();
+                assert_eq!(narrow.blocks, packed.blocks);
+                assert_eq!(narrow.num_components, packed.num_components);
+                assert_eq!(narrow.cut_vertices(), packed.cut_vertices());
+                assert_eq!(narrow.identity_node_prefix(), packed.identity_node_prefix());
+                assert_eq!(narrow.identity_edge_prefix(), packed.identity_edge_prefix());
+                assert_eq!(narrow.edges_flat_u40(), packed.edges_flat_u40());
+                assert_eq!(narrow.nodes_flat_u40(), packed.nodes_flat_u40());
+                for index in 0..narrow.total_block_edges() as usize {
+                    assert_eq!(narrow.edge_at(index), packed.edge_at(index));
+                }
+                if !compact {
+                    for index in 0..narrow.total_block_nodes() as usize {
+                        assert_eq!(narrow.node_at(index), packed.node_at(index));
+                    }
+                }
+            }
+        }
+        let values = [u32::MAX, 7];
+        assert_eq!(EdgeColumn::U32(&values).get(0), u32::MAX as u64);
+        assert_eq!(EdgeColumn::U32(&values).get(1), 7);
+        assert_eq!(WideCsrGraph::from_u32_edge_arrays(2, &[0], &[], 1).unwrap_err(),
+            WideBCTreeError::EdgeArrayLengthMismatch);
+        assert_eq!(WideCsrGraph::from_u32_edge_arrays(2, &[u32::MAX], &[0], 1).unwrap_err(),
+            WideBCTreeError::EndpointOutOfRange { edge: 0, node: u32::MAX as u64 });
     }
 
     #[test]
@@ -2424,6 +2639,109 @@ mod tests {
         assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES - 1, 32), 1);
         assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES, 1), 1);
         assert_eq!(csr_worker_count(PARALLEL_CSR_MIN_EDGES, 32), 2);
+    }
+
+    #[test]
+    fn serial_csr_reused_offsets_preserve_every_incidence_in_order() {
+        let mut state = 743u64;
+        for case_index in 0..512 {
+            let node_count = case_index % 31;
+            let edge_count = if node_count == 0 {
+                0
+            } else {
+                (random_u64(&mut state) % 97) as usize
+            };
+            let mut src = Vec::with_capacity(edge_count);
+            let mut dst = Vec::with_capacity(edge_count);
+            let mut rows = vec![Vec::new(); node_count];
+            for edge in 0..edge_count {
+                let u = random_u64(&mut state) as usize % node_count;
+                let v = random_u64(&mut state) as usize % node_count;
+                src.push(u as u64);
+                dst.push(v as u64);
+                if u != v {
+                    rows[u].push(edge as u64);
+                    rows[v].push(edge as u64);
+                }
+            }
+            for packed in [false, true] {
+                let graph = WideCsrGraph::from_edge_arrays_serial_with_packing(
+                    node_count as u64,
+                    node_count,
+                    EdgeColumn::Plain(&src),
+                    EdgeColumn::Plain(&dst),
+                    packed,
+                )
+                .unwrap();
+                let mut expected_offsets = vec![0];
+                let mut expected_edges = Vec::new();
+                for (node, row) in rows.iter().enumerate() {
+                    let range = graph.adjacency_range(node);
+                    let actual = range
+                        .map(|index| graph.edge_ids.get(index))
+                        .collect::<Vec<_>>();
+                    assert_eq!(&actual, row, "row {node} in case {case_index}");
+                    expected_edges.extend_from_slice(row);
+                    expected_offsets.push(expected_edges.len() as u64);
+                }
+                assert_eq!(graph.offsets.get(node_count), expected_edges.len() as u64);
+                if packed {
+                    assert!(matches!(graph.edge_ids, CsrColumn::Atomic32(_)));
+                } else {
+                    assert!(matches!(graph.edge_ids, CsrColumn::Plain(_)));
+                }
+                let reference = WideCsrGraph {
+                    num_nodes: node_count as u64,
+                    offsets: DenseU40::from_offsets(expected_offsets),
+                    edge_ids: CsrColumn::Plain(expected_edges),
+                    src: EdgeColumn::Plain(&src),
+                    dst: EdgeColumn::Plain(&dst),
+                };
+                let tree = WideBCTree::build(&graph);
+                let expected = WideBCTree::build(&reference);
+                assert_eq!(tree.blocks, expected.blocks);
+                assert_eq!(tree.nodes_flat(), expected.nodes_flat());
+                assert_eq!(tree.edges_flat(), expected.edges_flat());
+                assert_eq!(tree.cut_vertices(), expected.cut_vertices());
+                assert_eq!(tree.num_components, expected.num_components);
+            }
+        }
+    }
+
+    #[test]
+    fn serial_csr_packing_preserves_id_boundaries() {
+        for maximum_edge in [0, u32::MAX as u64, 1u64 << 32, CSR_PACKED_MAX, 1u64 << 33] {
+            let Ok(edge_count) = usize::try_from(maximum_edge + 1) else {
+                continue;
+            };
+            let mut column = CsrColumn::zeroed_serial(66, edge_count);
+            match &column {
+                CsrColumn::Atomic32(_) => assert!(maximum_edge <= u32::MAX as u64),
+                CsrColumn::AtomicPacked { high, .. } => {
+                    assert!(maximum_edge > u32::MAX as u64 && maximum_edge <= CSR_PACKED_MAX);
+                    assert_eq!(high.len(), 2);
+                }
+                CsrColumn::Plain(_) => assert!(maximum_edge > CSR_PACKED_MAX),
+            }
+            for index in [0, 63, 64, 65] {
+                column.write_serial(index, maximum_edge);
+                assert_eq!(column.get(index), maximum_edge);
+            }
+            assert_eq!(column.get(1), 0);
+            assert_eq!(column.get(62), 0);
+        }
+    }
+
+    #[test]
+    fn discovery_ranks_fit_u32_including_the_largest_rank() {
+        let mut ranks = DenseU40::zeroed(3);
+        assert!(matches!(ranks, DenseU40::U32(_)));
+        assert_eq!(ranks.get(0), 0);
+        ranks.set(0, 1);
+        ranks.set(2, u32::MAX as u64);
+        assert_eq!(ranks.get(0), 1);
+        assert_eq!(ranks.get(1), 0);
+        assert_eq!(ranks.get(2), u32::MAX as u64);
     }
 
     #[test]
