@@ -1036,6 +1036,11 @@ impl NodeMappingStorage for PackedU40Column {
 }
 
 trait I64Column: Sized {
+    /// False when the column can't hold negative values. Then a bitmap marks visited nodes.
+    const SIGNED: bool = true;
+    /// True when bit 31 can hold a mark, which needs u32 storage and values below 2^31.
+    const MARKABLE: bool = false;
+
     fn with_capacity(capacity: usize) -> Self;
     fn filled(len: usize, value: i64) -> Self;
     fn len(&self) -> usize;
@@ -1046,6 +1051,18 @@ trait I64Column: Sized {
     #[inline(always)]
     fn add_value(&mut self, index: usize, value: i64) {
         self.set_value(index, self.value(index) + value);
+    }
+
+    /// Mark bit of a column that can hold marks in bit 31, always false otherwise.
+    #[inline(always)]
+    fn is_marked(&self, _index: usize) -> bool {
+        false
+    }
+
+    /// Sets the mark bit. Don't read `value` for a marked entry.
+    #[inline(always)]
+    fn mark(&mut self, _index: usize) {
+        unreachable!("column has no mark bit")
     }
 }
 
@@ -1092,6 +1109,19 @@ impl CompactRankColumn {
 }
 
 impl I64Column for CompactRankColumn {
+    const SIGNED: bool = false;
+    const MARKABLE: bool = true;
+
+    #[inline(always)]
+    fn is_marked(&self, index: usize) -> bool {
+        self.0[index] & (1u32 << 31) != 0
+    }
+
+    #[inline(always)]
+    fn mark(&mut self, index: usize) {
+        self.0[index] |= 1u32 << 31;
+    }
+
     #[inline]
     fn with_capacity(capacity: usize) -> Self {
         Self(Vec::with_capacity(capacity))
@@ -1410,6 +1440,149 @@ pub struct Edge {
     pub dst: NodeId,
 }
 
+/// Receives the labels of the compacted work graph, in work edge order.
+trait WorkLabelSink {
+    fn begin(&mut self, old_edge_count: usize, retained: usize, total: usize);
+    /// `label` is the input edge id for the first `retained` edges, then a new virtual id.
+    fn record(&mut self, index: usize, label: u64);
+}
+
+struct EagerWorkLabels<L>(L);
+
+impl<L: U64Column> WorkLabelSink for EagerWorkLabels<L> {
+    fn begin(&mut self, _old_edge_count: usize, _retained: usize, total: usize) {
+        self.0 = L::with_capacity(total);
+    }
+
+    #[inline(always)]
+    fn record(&mut self, _index: usize, label: u64) {
+        self.0.push_value(label);
+    }
+}
+
+/// New virtual edge ids, in work edge order. They are consecutive, so only the range is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SyntheticLabels {
+    Range { first: u64, len: usize },
+    List(Vec<u64>),
+}
+
+impl SyntheticLabels {
+    fn len(&self) -> usize {
+        match self {
+            Self::Range { len, .. } => *len,
+            Self::List(ids) => ids.len(),
+        }
+    }
+
+    fn push(&mut self, id: u64) {
+        match self {
+            Self::Range { first, len } => {
+                if *len == 0 {
+                    *first = id;
+                    *len = 1;
+                } else if first.checked_add(*len as u64) == Some(id) {
+                    *len += 1;
+                } else {
+                    Self::promote_to_list(self).push(id);
+                }
+            }
+            Self::List(ids) => ids.push(id),
+        }
+    }
+
+    #[cold]
+    fn promote_to_list(&mut self) -> &mut Vec<u64> {
+        if let Self::Range { first, len } = *self {
+            *self = Self::List((0..len as u64).map(|offset| first + offset).collect());
+        }
+        match self {
+            Self::List(ids) => ids,
+            Self::Range { .. } => unreachable!(),
+        }
+    }
+}
+
+/// Work graph labels kept small, as a bitmap of kept input edges plus the range of new ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredWorkLabels {
+    retained_bits: Vec<u64>,
+    retained: usize,
+    synthetic: SyntheticLabels,
+}
+
+impl DeferredWorkLabels {
+    fn empty() -> Self {
+        Self {
+            retained_bits: Vec::new(),
+            retained: 0,
+            synthetic: SyntheticLabels::Range { first: 0, len: 0 },
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.retained + self.synthetic.len()
+    }
+
+    fn materialize<L: U64Column>(self) -> L {
+        let total = self.len();
+        let mut labels = L::with_capacity(total);
+        for (word_index, &word) in self.retained_bits.iter().enumerate() {
+            let base = (word_index as u64) << 6;
+            let mut word = word;
+            while word != 0 {
+                labels.push_value(base | word.trailing_zeros() as u64);
+                word &= word - 1;
+            }
+        }
+        assert_eq!(labels.len(), self.retained, "deferred work labels lost an edge");
+        drop(self.retained_bits);
+        match self.synthetic {
+            SyntheticLabels::Range { first, len } => {
+                for offset in 0..len as u64 {
+                    labels.push_value(first + offset);
+                }
+            }
+            SyntheticLabels::List(ids) => {
+                for id in ids {
+                    labels.push_value(id);
+                }
+            }
+        }
+        debug_assert_eq!(labels.len(), total);
+        labels
+    }
+}
+
+impl WorkLabelSink for DeferredWorkLabels {
+    fn begin(&mut self, old_edge_count: usize, retained: usize, _total: usize) {
+        self.retained_bits = vec![0u64; old_edge_count.div_ceil(64)];
+        self.retained = retained;
+        self.synthetic = SyntheticLabels::Range { first: 0, len: 0 };
+    }
+
+    #[inline(always)]
+    fn record(&mut self, index: usize, label: u64) {
+        if index < self.retained {
+            // kept input edges come in increasing id order
+            self.retained_bits[(label >> 6) as usize] |= 1u64 << (label & 63);
+        } else {
+            self.synthetic.push(label);
+        }
+    }
+}
+
+/// Labels returned by a work graph, either ready now or computed later.
+enum WorkGraphLabels<L> {
+    Eager(L),
+    Deferred(DeferredWorkLabels),
+}
+
+#[inline]
+fn deferred_work_labels_admitted() -> bool {
+    !triconn_layout_override().eager_labels
+}
+
 #[derive(Clone)]
 pub struct Graph {
     node_count: usize,
@@ -1677,12 +1850,37 @@ impl Graph {
         self.next.clear();
     }
 
+    /// Compacts the work graph in place (kept input edges first, then new ones) and returns its labels.
     fn compact_work_graph<L: U64Column>(
         &mut self,
         consumed: &[bool],
         self_loops: SelfLoopFlags<'_>,
         synthetic: &[(u64, u64, u64)],
     ) -> L {
+        let mut labels = EagerWorkLabels(L::with_capacity(0));
+        self.compact_work_graph_with(consumed, self_loops, synthetic, &mut labels);
+        labels.0
+    }
+
+    /// Same compaction, but returns the labels in the small bitmap form.
+    fn compact_work_graph_deferred(
+        &mut self,
+        consumed: &[bool],
+        self_loops: SelfLoopFlags<'_>,
+        synthetic: &[(u64, u64, u64)],
+    ) -> DeferredWorkLabels {
+        let mut labels = DeferredWorkLabels::empty();
+        self.compact_work_graph_with(consumed, self_loops, synthetic, &mut labels);
+        labels
+    }
+
+    fn compact_work_graph_with(
+        &mut self,
+        consumed: &[bool],
+        self_loops: SelfLoopFlags<'_>,
+        synthetic: &[(u64, u64, u64)],
+        labels: &mut impl WorkLabelSink,
+    ) {
         let old_edge_count = self.num_edges();
         assert_eq!(consumed.len(), old_edge_count);
         let retained = (0..old_edge_count)
@@ -1694,7 +1892,8 @@ impl Graph {
         assert!(new_edge_count <= old_edge_count);
 
         self.release_adjacency();
-        let mut labels = L::with_capacity(new_edge_count);
+        labels.begin(old_edge_count, retained, new_edge_count);
+        let mut emitted = 0usize;
         let mut heads = vec![INVALID; self.node_count];
         let mut next = NextColumn::with_capacity(new_edge_count);
         self.targets.compact_edges(
@@ -1702,21 +1901,21 @@ impl Graph {
             |edge| !consumed[edge] && !self_loops.is_loop(edge),
             synthetic,
             |label, source, target| {
-                let first = labels
-                    .len()
+                let first = emitted
                     .checked_mul(2)
                     .expect("wide graph is too large");
                 next.push(heads[source as usize]);
                 heads[source as usize] = first as u64;
                 next.push(heads[target as usize]);
                 heads[target as usize] = first as u64 + 1;
-                labels.push_value(label);
+                labels.record(emitted, label);
+                emitted += 1;
             },
         );
+        assert_eq!(emitted, new_edge_count);
         assert_eq!(self.num_edges(), new_edge_count);
         self.heads = HeadColumn::Plain(heads);
         self.next = next;
-        labels
     }
 
     fn release_edge_storage(&mut self) {
@@ -2150,7 +2349,8 @@ trait GraphAccess: Deref<Target = Graph> {
         _consumed: &[bool],
         _self_loops: SelfLoopFlags<'_>,
         _synthetic: &[(u64, u64, u64)],
-    ) -> Option<L> {
+        _defer_labels: bool,
+    ) -> Option<WorkGraphLabels<L>> {
         None
     }
 }
@@ -2195,11 +2395,18 @@ impl<const COMPACT_WORK_GRAPH: bool> GraphAccess for GraphMut<'_, COMPACT_WORK_G
         consumed: &[bool],
         self_loops: SelfLoopFlags<'_>,
         synthetic: &[(u64, u64, u64)],
-    ) -> Option<L> {
-        if COMPACT_WORK_GRAPH {
-            Some(self.0.compact_work_graph(consumed, self_loops, synthetic))
-        } else {
+        defer_labels: bool,
+    ) -> Option<WorkGraphLabels<L>> {
+        if !COMPACT_WORK_GRAPH {
             None
+        } else if defer_labels {
+            Some(WorkGraphLabels::Deferred(
+                self.0.compact_work_graph_deferred(consumed, self_loops, synthetic),
+            ))
+        } else {
+            Some(WorkGraphLabels::Eager(
+                self.0.compact_work_graph(consumed, self_loops, synthetic),
+            ))
         }
     }
 }
@@ -4384,6 +4591,8 @@ fn build_spqr_tree_filtered_view_impl<
     let multi_comps: Vec<SplitComponent<CE>>;
     let mut owned_wg: Option<Graph> = None;
     let mut weid_to_label = L::with_capacity(0);
+    // work graph labels stay a bitmap until the relabel step
+    let mut deferred_labels: Option<DeferredWorkLabels> = None;
     let relabel_edges;
 
     if multi_edges == MultiEdgeMode::KnownSimple && m_real == m {
@@ -4430,10 +4639,19 @@ fn build_spqr_tree_filtered_view_impl<
                 relabel_edges = false;
             } else {
                 let t_work_graph = Instant::now();
-                if let Some(labels) =
-                    graph.compact_work_graph::<L>(&consumed, self_loops, &synthetic)
-                {
-                    weid_to_label = labels;
+                if let Some(labels) = graph.compact_work_graph::<L>(
+                    &consumed,
+                    self_loops,
+                    &synthetic,
+                    deferred_work_labels_admitted(),
+                ) {
+                    match labels {
+                        WorkGraphLabels::Eager(labels) => weid_to_label = labels,
+                        WorkGraphLabels::Deferred(labels) => {
+                            note_triconn_layout(|used| used.deferred_labels += 1);
+                            deferred_labels = Some(labels);
+                        }
+                    }
                 } else {
                     // splitting is done reading the input adjacency. From here the DFS reads the work graph
                     graph.release_adjacency();
@@ -4522,8 +4740,14 @@ fn build_spqr_tree_filtered_view_impl<
         t.c_precombine_components = t.c_multi_components.saturating_add(wcomps.len() as u64);
     }
     add_timing!(t_triconn_us, t_triconn);
+    // relabeling reads no graph column, so free the edges first to lower peak memory
+    A::release_input_edges(graph);
 
     let t_relabel = Instant::now();
+    if let Some(labels) = deferred_labels.take() {
+        debug_assert!(relabel_edges);
+        weid_to_label = labels.materialize::<L>();
+    }
     if relabel_edges {
         for comp in &mut wcomps {
             comp.edges.map_in_place(|mut se| {
@@ -4537,7 +4761,6 @@ fn build_spqr_tree_filtered_view_impl<
     }
     drop(weid_to_label);
     add_timing!(t_relabel_us, t_relabel);
-    A::release_input_edges(graph);
 
     let t_combine = Instant::now();
     let mut all = combine_components(multi_comps, wcomps, &mut next_virtual);
@@ -5332,7 +5555,13 @@ fn radix_sort_u64_pairs<C: U64Column>(
     }
 }
 
+/// Turns the 1 based permutation `values[i] = p(i)` into its 0 based inverse, in place.
+/// Signed columns mark done entries by negation. Unsigned ones use a bitmap.
 fn invert_permutation<C: I64Column>(values: &mut C) {
+    if !C::SIGNED {
+        invert_permutation_unsigned(values);
+        return;
+    }
     for start in 0..values.len() {
         if values.value(start) < 0 {
             continue;
@@ -5352,11 +5581,35 @@ fn invert_permutation<C: I64Column>(values: &mut C) {
     }
 }
 
-fn order_edges_by_source_phi<C: U64Column>(
+/// Same as `invert_permutation` without negative marks, and each cycle is walked once.
+fn invert_permutation_unsigned<C: I64Column>(values: &mut C) {
+    let len = values.len();
+    let mut done = vec![0u64; len.div_ceil(64)];
+    for start in 0..len {
+        if done[start >> 6] >> (start & 63) & 1 != 0 {
+            continue;
+        }
+        let mut current = start;
+        let mut next = values.value(current) as usize - 1;
+        while next != start {
+            let next_next = values.value(next) as usize - 1;
+            values.set_value(next, current as i64);
+            done[next >> 6] |= 1u64 << (next & 63);
+            current = next;
+            next = next_next;
+        }
+        values.set_value(start, current as i64);
+        done[start >> 6] |= 1u64 << (start & 63);
+    }
+}
+
+/// Orders edges by (source, phi, edge id), where phi is the path search sort key.
+/// Phi keys reach 3n+2, so they use column `K`, which may be wider than `O`.
+fn order_edges_by_source_phi<O: U64Column, K: U64Column>(
     nodes: usize,
     edges: usize,
-    offsets: &mut C,
-    ordered: &mut C,
+    offsets: &mut O,
+    ordered: &mut O,
     edge_source: impl Fn(usize) -> Option<usize>,
     edge_phi: impl Fn(usize) -> u64,
 ) -> usize {
@@ -5386,9 +5639,9 @@ fn order_edges_by_source_phi<C: U64Column>(
 
     let mut small = [(0u64, 0u64); 64];
     let mut scratch = Vec::new();
-    let mut radix_keys = C::with_capacity(0);
-    let mut radix_scratch_keys = C::with_capacity(0);
-    let mut radix_scratch_edges = C::with_capacity(0);
+    let mut radix_keys = K::with_capacity(0);
+    let mut radix_scratch_keys = K::with_capacity(0);
+    let mut radix_scratch_edges = O::with_capacity(0);
     for source in 0..nodes {
         let begin = offsets.value(source) as usize;
         let end = offsets.value(source + 1) as usize;
@@ -5439,16 +5692,16 @@ fn order_edges_by_source_phi<C: U64Column>(
     total
 }
 
-fn radix_sort_source_range<C: U64Column>(
-    ordered: &mut C,
+fn radix_sort_source_range<O: U64Column, K: U64Column>(
+    ordered: &mut O,
     begin: usize,
-    keys: &mut C,
-    scratch_keys: &mut C,
-    scratch_edges: &mut C,
+    keys: &mut K,
+    scratch_keys: &mut K,
+    scratch_edges: &mut O,
 ) {
     const RADIX: usize = 1 << 16;
     let mut counts = [0usize; RADIX];
-    for pass in 0..C::RADIX_PASSES {
+    for pass in 0..K::RADIX_PASSES {
         counts.fill(0);
         let shift = pass * 16;
         for index in 0..keys.len() {
@@ -5479,11 +5732,399 @@ fn radix_sort_source_range<C: U64Column>(
             }
         }
     }
-    if C::RADIX_PASSES & 1 != 0 {
+    if K::RADIX_PASSES & 1 != 0 {
         for index in 0..keys.len() {
             ordered.set_value(begin + index, scratch_edges.value(index));
         }
     }
+}
+
+/// Test only switches that force the bigger layouts, while normal runs always use the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TriconnLayoutOverride {
+    /// Keep the 40 byte frames even where 12 byte frames would work.
+    pub wide_frames: bool,
+    /// Keep adjacency links at the width of `C`, even when slot ids fit in 32 bits.
+    pub wide_slots: bool,
+    /// Build the label column during compaction, not after triconnectivity.
+    pub eager_labels: bool,
+    /// Keep `hp_deleted` as a separate byte column.
+    pub separate_hp_deleted: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRICONN_LAYOUT_OVERRIDE: std::cell::Cell<TriconnLayoutOverride> =
+        const { std::cell::Cell::new(TriconnLayoutOverride {
+            wide_frames: false,
+            wide_slots: false,
+            eager_labels: false,
+            separate_hp_deleted: false,
+        }) };
+}
+
+/// Runs `f` with `layout` forced on this test thread.
+#[cfg(test)]
+pub(crate) fn with_triconn_layout_override<R>(
+    layout: TriconnLayoutOverride,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(TriconnLayoutOverride);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRICONN_LAYOUT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(TRICONN_LAYOUT_OVERRIDE.with(|cell| cell.replace(layout)));
+    f()
+}
+
+/// Counts of the small layouts picked on this thread, for tests only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TriconnLayoutUse {
+    pub compact_frames: u32,
+    pub wide_frames: u32,
+    pub u32_slots: u32,
+    pub folded_hp_deleted: u32,
+    pub deferred_labels: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRICONN_LAYOUT_USE: std::cell::Cell<TriconnLayoutUse> =
+        const { std::cell::Cell::new(TriconnLayoutUse {
+            compact_frames: 0,
+            wide_frames: 0,
+            u32_slots: 0,
+            folded_hp_deleted: 0,
+            deferred_labels: 0,
+        }) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_triconn_layout_use() -> TriconnLayoutUse {
+    TRICONN_LAYOUT_USE.with(|cell| cell.replace(TriconnLayoutUse::default()))
+}
+
+#[inline(always)]
+fn note_triconn_layout(note: impl FnOnce(&mut TriconnLayoutUse)) {
+    #[cfg(test)]
+    TRICONN_LAYOUT_USE.with(|cell| {
+        let mut used = cell.get();
+        note(&mut used);
+        cell.set(used);
+    });
+    #[cfg(not(test))]
+    let _ = note;
+}
+
+#[inline(always)]
+fn triconn_layout_override() -> TriconnLayoutOverride {
+    #[cfg(test)]
+    {
+        TRICONN_LAYOUT_OVERRIDE.with(|cell| cell.get())
+    }
+    #[cfg(not(test))]
+    {
+        TriconnLayoutOverride::default()
+    }
+}
+
+/// True when the 32 bit link arrays can be used because every value stays below u32::MAX.
+#[inline]
+fn triconn_u32_slots_fit(edges: usize) -> bool {
+    (edges as u64) < u32::MAX as u64
+}
+
+#[inline]
+fn triconn_u32_slots_admitted(edges: usize) -> bool {
+    triconn_u32_slots_fit(edges) && !triconn_layout_override().wide_slots
+}
+
+/// u32 column with `u32::MAX` as INVALID, for values below u32::MAX.
+struct U32SlotColumn(Vec<u32>);
+
+impl U32SlotColumn {
+    const NONE: u32 = u32::MAX;
+
+    #[inline(always)]
+    fn encode(value: u64) -> u32 {
+        if value == INVALID {
+            Self::NONE
+        } else {
+            assert!(value < Self::NONE as u64, "value does not fit in a 32-bit slot column");
+            value as u32
+        }
+    }
+
+    #[inline(always)]
+    fn decode(value: u32) -> u64 {
+        if value == Self::NONE {
+            INVALID
+        } else {
+            value as u64
+        }
+    }
+}
+
+impl U64Column for U32SlotColumn {
+    const RADIX_PASSES: usize = 2;
+    const VALUE_LIMIT: u64 = u32::MAX as u64;
+
+    #[inline]
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    #[inline]
+    fn filled(len: usize, value: u64) -> Self {
+        Self(vec![Self::encode(value); len])
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn value(&self, index: usize) -> u64 {
+        Self::decode(self.0[index])
+    }
+
+    #[inline(always)]
+    fn set_value(&mut self, index: usize, value: u64) {
+        self.0[index] = Self::encode(value);
+    }
+
+    #[inline(always)]
+    fn push_value(&mut self, value: u64) {
+        self.0.push(Self::encode(value));
+    }
+
+    #[inline(always)]
+    fn pop_value(&mut self) -> Option<u64> {
+        self.0.pop().map(Self::decode)
+    }
+
+    #[inline(always)]
+    fn last_value(&self) -> Option<u64> {
+        self.0.last().map(|&value| Self::decode(value))
+    }
+
+    #[inline]
+    fn clear_values(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    fn resize_values(&mut self, len: usize, value: u64) {
+        self.0.resize(len, Self::encode(value));
+    }
+}
+
+/// Link column for the path search, paired with the slot content column `C` that also holds virtual ids.
+trait SlotColumn<C: U64Column>: U64Column {
+    /// Used with explicit slots. Turns the per source order column into the identity 0..m.
+    fn into_identity_edges(self) -> C;
+}
+
+impl SlotColumn<Vec<u64>> for Vec<u64> {
+    fn into_identity_edges(mut self) -> Vec<u64> {
+        for slot in 0..self.len() {
+            self.set_value(slot, slot as u64);
+        }
+        self
+    }
+}
+
+impl SlotColumn<PackedU40Column> for PackedU40Column {
+    fn into_identity_edges(mut self) -> PackedU40Column {
+        for slot in 0..self.len() {
+            self.set_value(slot, slot as u64);
+        }
+        self
+    }
+}
+
+impl SlotColumn<PackedU40Column> for U32SlotColumn {
+    fn into_identity_edges(self) -> PackedU40Column {
+        // slot ids fit in u32, so reuse the buffer as `low`, and `high` is all zero
+        let mut low = self.0;
+        for (slot, value) in low.iter_mut().enumerate() {
+            *value = slot as u32;
+        }
+        let high = vec![0u8; low.len()];
+        PackedU40Column { low, high }
+    }
+}
+
+impl SlotColumn<Vec<u64>> for U32SlotColumn {
+    fn into_identity_edges(self) -> Vec<u64> {
+        let len = self.0.len();
+        drop(self);
+        (0..len as u64).collect()
+    }
+}
+
+/// One frame of the iterative path search (Gutwenger Mutzel `pathSearch`).
+/// `ei` is read from slot `cur` once, and not updated if the slot later gets a virtual edge.
+trait PathSearchFrame: Copy {
+    /// When true, `v` and `cur` are not stored but worked out from `ei` (explicit slots only).
+    const DERIVED: bool;
+    fn new(v: u64, outv: i64, cur: u64, ei: u64) -> Self;
+    fn ei(&self) -> u64;
+    fn after(&self) -> bool;
+    fn set_after(&mut self, after: bool);
+    fn outv(&self) -> i64;
+    fn decrement_outv(&mut self);
+    fn stored_v(&self) -> u64;
+    fn stored_cur(&self) -> u64;
+    /// Moves to the next slot, and `after` stays the same.
+    fn advance(&mut self, cur: u64, ei: u64);
+}
+
+/// The standard 40 byte frame.
+#[derive(Clone, Copy)]
+struct WidePathFrame {
+    v: u64,
+    outv: i64,
+    cur: u64,
+    ei: u64,
+    after: bool,
+}
+
+impl PathSearchFrame for WidePathFrame {
+    const DERIVED: bool = false;
+
+    #[inline(always)]
+    fn new(v: u64, outv: i64, cur: u64, ei: u64) -> Self {
+        Self {
+            v,
+            outv,
+            cur,
+            ei,
+            after: false,
+        }
+    }
+
+    #[inline(always)]
+    fn ei(&self) -> u64 {
+        self.ei
+    }
+
+    #[inline(always)]
+    fn after(&self) -> bool {
+        self.after
+    }
+
+    #[inline(always)]
+    fn set_after(&mut self, after: bool) {
+        self.after = after;
+    }
+
+    #[inline(always)]
+    fn outv(&self) -> i64 {
+        self.outv
+    }
+
+    #[inline(always)]
+    fn decrement_outv(&mut self) {
+        self.outv -= 1;
+    }
+
+    #[inline(always)]
+    fn stored_v(&self) -> u64 {
+        self.v
+    }
+
+    #[inline(always)]
+    fn stored_cur(&self) -> u64 {
+        self.cur
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, cur: u64, ei: u64) {
+        self.cur = cur;
+        self.ei = ei;
+    }
+}
+
+/// 12 byte frame with `ei` and the `after` bit in one word, plus `outv` as i32.
+#[derive(Clone, Copy)]
+#[repr(C, packed(4))]
+struct CompactPathFrame {
+    word: u64,
+    outv: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactPathFrame>() == 12);
+const _: () = assert!(std::mem::size_of::<WidePathFrame>() == 40);
+
+impl CompactPathFrame {
+    const AFTER: u64 = 1u64 << 63;
+}
+
+impl PathSearchFrame for CompactPathFrame {
+    const DERIVED: bool = true;
+
+    #[inline(always)]
+    fn new(_v: u64, outv: i64, _cur: u64, ei: u64) -> Self {
+        debug_assert!(ei < Self::AFTER);
+        debug_assert!(outv >= i32::MIN as i64 && outv <= i32::MAX as i64);
+        Self {
+            word: ei,
+            outv: outv as i32,
+        }
+    }
+
+    #[inline(always)]
+    fn ei(&self) -> u64 {
+        self.word & !Self::AFTER
+    }
+
+    #[inline(always)]
+    fn after(&self) -> bool {
+        self.word & Self::AFTER != 0
+    }
+
+    #[inline(always)]
+    fn set_after(&mut self, after: bool) {
+        self.word = (self.word & !Self::AFTER) | ((after as u64) << 63);
+    }
+
+    #[inline(always)]
+    fn outv(&self) -> i64 {
+        self.outv as i64
+    }
+
+    #[inline(always)]
+    fn decrement_outv(&mut self) {
+        self.outv = self.outv - 1;
+    }
+
+    #[inline(always)]
+    fn stored_v(&self) -> u64 {
+        unreachable!("compact path-search frames derive their node")
+    }
+
+    #[inline(always)]
+    fn stored_cur(&self) -> u64 {
+        unreachable!("compact path-search frames derive their slot")
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, _cur: u64, ei: u64) {
+        debug_assert!(ei < Self::AFTER);
+        self.word = (self.word & Self::AFTER) | ei;
+    }
+}
+
+/// 12 byte frames need explicit slots and adjacency counts that fit in i32.
+#[inline]
+fn compact_path_frames_admitted(explicit_slots: bool, max_adjacency_count: usize) -> bool {
+    explicit_slots
+        && (max_adjacency_count as u64) <= i32::MAX as u64
+        && !triconn_layout_override().wide_frames
 }
 
 fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
@@ -5492,41 +6133,66 @@ fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
     next_virtual: &mut u64,
     consumed: &[bool],
 ) -> Vec<SplitComponent<CE>> {
+    // When node ids fit in u32, DFS numbers and ranks use u32 because values are 1..=n and ids < n
     let compact_nodes = graph.num_nodes() <= u32::MAX as usize;
     let compact_edges = graph.num_edges() <= u32::MAX as usize;
+    let u32_slots = triconn_u32_slots_admitted(graph.num_edges());
+    note_triconn_layout(|used| used.u32_slots += u32::from(u32_slots && compact_nodes));
     if compact_nodes
         && compact_edges
         && triconn_packed_columns_save_enough(graph.num_nodes(), graph.num_edges(), *next_virtual)
     {
-        triconn_decompose_impl::<
-            PackedU40Column,
-            PackedI40Column,
-            CompactRankColumn,
-            Vec<u32>,
-            CE,
-            G,
-        >(
-            graph,
-            reference_eid,
-            next_virtual,
-            consumed,
-            true,
-        )
+        if u32_slots {
+            triconn_decompose_impl::<
+                PackedU40Column,
+                CompactRankColumn,
+                CompactRankColumn,
+                Vec<u32>,
+                U32SlotColumn,
+                CE,
+                G,
+            >(graph, reference_eid, next_virtual, consumed, true)
+        } else {
+            triconn_decompose_impl::<
+                PackedU40Column,
+                CompactRankColumn,
+                CompactRankColumn,
+                Vec<u32>,
+                PackedU40Column,
+                CE,
+                G,
+            >(graph, reference_eid, next_virtual, consumed, true)
+        }
     } else if compact_nodes && compact_edges {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, CompactRankColumn, Vec<u32>, CE, G>(
-            graph,
-            reference_eid,
-            next_virtual,
-            consumed,
-            true,
-        )
+        if u32_slots {
+            triconn_decompose_impl::<
+                Vec<u64>,
+                CompactRankColumn,
+                CompactRankColumn,
+                Vec<u32>,
+                U32SlotColumn,
+                CE,
+                G,
+            >(graph, reference_eid, next_virtual, consumed, true)
+        } else {
+            triconn_decompose_impl::<
+                Vec<u64>,
+                CompactRankColumn,
+                CompactRankColumn,
+                Vec<u32>,
+                Vec<u64>,
+                CE,
+                G,
+            >(graph, reference_eid, next_virtual, consumed, true)
+        }
     } else if compact_nodes && triconn_u40_fits(graph.num_nodes(), graph.num_edges(), *next_virtual)
     {
         triconn_decompose_impl::<
             PackedU40Column,
-            PackedI40Column,
+            CompactRankColumn,
             CompactRankColumn,
             Vec<u32>,
+            PackedU40Column,
             CE,
             G,
         >(
@@ -5542,6 +6208,7 @@ fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
             PackedI40Column,
             PackedI40Column,
             PackedU40Column,
+            PackedU40Column,
             CE,
             G,
         >(
@@ -5552,7 +6219,7 @@ fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
             true,
         )
     } else if compact_nodes {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, CompactRankColumn, Vec<u32>, CE, G>(
+        triconn_decompose_impl::<Vec<u64>, CompactRankColumn, CompactRankColumn, Vec<u32>, Vec<u64>, CE, G>(
             graph,
             reference_eid,
             next_virtual,
@@ -5560,7 +6227,7 @@ fn triconn_decompose_view<CE: ComponentEdges, G: GraphAccess>(
             true,
         )
     } else {
-        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<i64>, Vec<u64>, CE, G>(
+        triconn_decompose_impl::<Vec<u64>, Vec<i64>, Vec<i64>, Vec<u64>, Vec<u64>, CE, G>(
             graph,
             reference_eid,
             next_virtual,
@@ -5604,6 +6271,7 @@ fn triconn_decompose_impl<
     S: I64Column,
     R: I64Column,
     V: VirtualValueColumn,
+    A: SlotColumn<C>,
     CE: ComponentEdges,
     G: GraphAccess,
 >(
@@ -5696,11 +6364,18 @@ fn triconn_decompose_impl<
         }};
     }
 
-    let mut al_next = C::with_capacity(m);
-    let mut al_prev = C::with_capacity(m);
+    // links use `A` (u32 when everything fits), slot contents keep `C` since they hold virtual ids
+    let mut al_next = A::with_capacity(m);
+    let mut al_prev = A::with_capacity(m);
     let mut hp_values = R::with_capacity(m);
     let mut hp_next = C::with_capacity(m);
-    let mut hp_deleted: Vec<bool> = Vec::with_capacity(m);
+    // with u32 ranks and n < 2^31, bit 31 of a value is its deleted flag, else use a byte column
+    let fold_hp_deleted = R::MARKABLE
+        && (n as u64) < (1u64 << 31)
+        && !triconn_layout_override().separate_hp_deleted;
+    let mut hp_deleted: Vec<bool> =
+        if fold_hp_deleted { Vec::new() } else { Vec::with_capacity(m) };
+    note_triconn_layout(|used| used.folded_hp_deleted += u32::from(fold_hp_deleted));
 
     let mut degree = CountColumn::zeros(n);
     let mut tree_arc = C::filled(n, INVALID);
@@ -5811,7 +6486,7 @@ fn triconn_decompose_impl<
     graph.release_adjacency();
 
     let maxb = 3 * n as i64 + 2;
-    let mut oadj_offsets = C::filled(n + 1, 0);
+    let mut oadj_offsets = A::filled(n + 1, 0);
     let edge_source = |i: usize| {
         matches!(me_flags[i] & EDGE_TYPE, 1 | 2).then(|| me_src!(i) as usize)
     };
@@ -5830,7 +6505,14 @@ fn triconn_decompose_impl<
         debug_assert!(phi >= 1 && phi <= maxb);
         phi as u64
     };
-    let total_edges = order_edges_by_source_phi(n, m, &mut oadj_offsets, &mut al_prev, edge_source, edge_phi);
+    let total_edges = order_edges_by_source_phi::<A, C>(
+        n,
+        m,
+        &mut oadj_offsets,
+        &mut al_prev,
+        edge_source,
+        edge_phi,
+    );
 
     // use edge ids as slots only when every input edge is in the adjacency, else keep the map
     let explicit_slot_base = if use_edge_ids_as_slots && total_edges == m {
@@ -5893,7 +6575,9 @@ fn triconn_decompose_impl<
                 let slot = hp_values.len() as u64;
                 hp_values.push_value(newnum.value(fr.v as usize));
                 hp_next.push_value(INVALID);
-                hp_deleted.push(false);
+                if !fold_hp_deleted {
+                    hp_deleted.push(false);
+                }
                 let heap_node = w as usize;
                 let tail = al_next.value(heap_node);
                 if tail != INVALID {
@@ -5935,17 +6619,20 @@ fn triconn_decompose_impl<
     for v in 0..n {
         number.set_value(newnum.value(v) as usize - 1, v as i64);
     }
-    let mut ah_head = C::filled(n, INVALID);
-    let mut al_edge;
+    let mut ah_head = A::filled(n, INVALID);
+    let mut al_edge: C;
+    // largest starting adjacency count. Counts only go down after
+    let mut max_adjacency_count = 0usize;
     if explicit_slot_base != 0 {
         // allocate the back links only after the second DFS. The ordered edges become the slot contents
-        let mut ordered_edges = std::mem::replace(&mut al_prev, me_adj_p);
+        let ordered_edges = std::mem::replace(&mut al_prev, A::with_capacity(0));
         me_adj_p = C::with_capacity(0);
         al_prev.resize_values(m, INVALID);
         al_next.resize_values(m, INVALID);
         for v in 0..n {
             let begin = oadj_offsets.value(v) as usize;
             let end = oadj_offsets.value(v + 1) as usize;
+            max_adjacency_count = max_adjacency_count.max(end - begin);
             ah_count.push_value((end - begin) as i64);
             let mut tail = INVALID;
             for index in begin..end {
@@ -5959,15 +6646,14 @@ fn triconn_decompose_impl<
                 tail = slot;
             }
         }
-        for slot in 0..m {
-            ordered_edges.set_value(slot, slot as u64);
-        }
-        al_edge = ordered_edges;
+        debug_assert_eq!(ordered_edges.len(), m);
+        al_edge = ordered_edges.into_identity_edges();
     } else {
         al_edge = C::with_capacity(m);
         for v in 0..n {
             let begin = oadj_offsets.value(v) as usize;
             let end = oadj_offsets.value(v + 1) as usize;
+            max_adjacency_count = max_adjacency_count.max(end - begin);
             ah_count.push_value((end - begin) as i64);
             let mut tail = INVALID;
             for idx in begin..end {
@@ -5996,7 +6682,13 @@ fn triconn_decompose_impl<
             let __vi = $v as usize;
             loop {
                 let __head = hp_head.value(__vi);
-                if __head == INVALID || !hp_deleted[__head as usize] {
+                if __head == INVALID
+                    || !(if fold_hp_deleted {
+                        hp_values.is_marked(__head as usize)
+                    } else {
+                        hp_deleted[__head as usize]
+                    })
+                {
                     break;
                 }
                 hp_head.set_value(__vi, hp_next.value(__head as usize));
@@ -6087,7 +6779,11 @@ fn triconn_decompose_impl<
         ($ei:expr) => {
             let slot = me_hi_slot.value($ei as usize);
             if slot != INVALID && (slot as usize) < hp_values.len() {
-                hp_deleted[slot as usize] = true;
+                if fold_hp_deleted {
+                    hp_values.mark(slot as usize);
+                } else {
+                    hp_deleted[slot as usize] = true;
+                }
             }
         };
     }
@@ -6133,401 +6829,434 @@ fn triconn_decompose_impl<
     let mut estack = C::with_capacity(m + n);
     let mut comps: Vec<SplitComponent<CE>> = Vec::new();
 
-    struct PS {
-        v: u64,
-        outv: i64,
-        cur: u64,
-        ei: u64,
-        after: bool,
-    }
-
     let s0 = 0u64;
-    let (fei, fpos) = adj_front!(s0).expect("start vertex has no adj");
-    let mut cs: Vec<PS> = vec![PS {
-        v: s0,
-        outv: adj_count!(s0),
-        cur: fpos,
-        ei: fei,
-        after: false,
-    }];
 
-    while !cs.is_empty() {
-        let idx = cs.len() - 1;
+    // 12 byte frames store only ei, after and outv. v and cur are worked out from ei
+    // This works because a slot only gets new edges with the same source, and only with explicit slots
+    let compact_frames =
+        compact_path_frames_admitted(explicit_slot_base != 0, max_adjacency_count);
+    note_triconn_layout(|used| {
+        used.compact_frames += u32::from(compact_frames);
+        used.wide_frames += u32::from(!compact_frames);
+    });
 
-        if !cs[idx].after && me_flags[cs[idx].ei as usize] & EDGE_TYPE == 1 {
-            let ei = cs[idx].ei;
-            let w = me_dst!(ei);
-            let vn = newnum.value(cs[idx].v as usize);
-            if me_flags[ei as usize] & EDGE_START != 0 {
-                if ta.get(top) > lp1.value(w as usize) {
-                    let mut y = 0i64;
-                    let mut bv;
-                    loop {
-                        y = std::cmp::max(y, th.get(top));
-                        bv = tb.get(top);
-                        top -= 1;
-                        if ta.get(top) <= lp1.value(w as usize) {
-                            break;
+    macro_rules! path_search {
+        ($Frame:ty) => {{
+            const DERIVED: bool = <$Frame as PathSearchFrame>::DERIVED;
+            const SHADOW: bool = DERIVED && cfg!(debug_assertions);
+            let mut shadow: Vec<(u64, u64)> = Vec::new();
+            let (fei, fpos) = adj_front!(s0).expect("start vertex has no adj");
+            let mut cs: Vec<$Frame> =
+                vec![<$Frame as PathSearchFrame>::new(s0, adj_count!(s0), fpos, fei)];
+            if SHADOW {
+                shadow.push((s0, fpos));
+            }
+
+            while !cs.is_empty() {
+                let idx = cs.len() - 1;
+
+                if !cs[idx].after() && me_flags[cs[idx].ei() as usize] & EDGE_TYPE == 1 {
+                    let ei = cs[idx].ei();
+                    let w = me_dst!(ei);
+                    let fv = if DERIVED { me_src!(ei) } else { cs[idx].stored_v() };
+                    if SHADOW {
+                        assert_eq!(fv, shadow[idx].0, "derived path-search node");
+                    }
+                    let vn = newnum.value(fv as usize);
+                    if me_flags[ei as usize] & EDGE_START != 0 {
+                        if ta.get(top) > lp1.value(w as usize) {
+                            let mut y = 0i64;
+                            let mut bv;
+                            loop {
+                                y = std::cmp::max(y, th.get(top));
+                                bv = tb.get(top);
+                                top -= 1;
+                                if ta.get(top) <= lp1.value(w as usize) {
+                                    break;
+                                }
+                            }
+                            push_stack_slot!();
+                            th.set(top, y);
+                            ta.set(top, lp1.value(w as usize));
+                            tb.set(top, bv);
+                        } else {
+                            push_stack_slot!();
+                            th.set(top, newnum.value(w as usize) + nd_arr.value(w as usize) - 1);
+                            ta.set(top, lp1.value(w as usize));
+                            tb.set(top, vn);
+                        }
+                        push_stack_slot!();
+                        ta.set(top, -1);
+                    }
+                    cs[idx].set_after(true);
+                    if let Some((ce, cp)) = adj_front!(w) {
+                        cs.push(<$Frame as PathSearchFrame>::new(w, adj_count!(w), cp, ce));
+                        if SHADOW {
+                            shadow.push((w, cp));
                         }
                     }
-                    push_stack_slot!();
-                    th.set(top, y);
-                    ta.set(top, lp1.value(w as usize));
-                    tb.set(top, bv);
-                } else {
-                    push_stack_slot!();
-                    th.set(top, newnum.value(w as usize) + nd_arr.value(w as usize) - 1);
-                    ta.set(top, lp1.value(w as usize));
-                    tb.set(top, vn);
-                }
-                push_stack_slot!();
-                ta.set(top, -1);
-            }
-            cs[idx].after = true;
-            if let Some((ce, cp)) = adj_front!(w) {
-                cs.push(PS {
-                    v: w,
-                    outv: adj_count!(w),
-                    cur: cp,
-                    ei: ce,
-                    after: false,
-                });
-            }
-            continue;
-        } else if cs[idx].after {
-            let v = cs[idx].v;
-            let vn = newnum.value(v as usize);
-            let itp = cs[idx].cur;
-            let tei = cs[idx].ei;
-            let mut w = me_dst!(tei);
-            let mut wn = newnum.value(w as usize);
+                    continue;
+                } else if cs[idx].after() {
+                    let tei = cs[idx].ei();
+                    let v = if DERIVED { me_src!(tei) } else { cs[idx].stored_v() };
+                    let vn = newnum.value(v as usize);
+                    let itp = if DERIVED { adjacency_slot!(tei) } else { cs[idx].stored_cur() };
+                    if SHADOW {
+                        assert_eq!((v, itp), shadow[idx], "derived path-search frame");
+                    }
+                    let mut w = me_dst!(tei);
+                    let mut wn = newnum.value(w as usize);
 
-            estack.push_value(tree_arc.value(w as usize));
+                    estack.push_value(tree_arc.value(w as usize));
 
-            while vn != 1
-                && (ta.get(top) == vn
-                    || (degree.value(w as usize) == 2
-                        && adj_front!(w)
-                            .map_or(false, |(fe, _)| newnum.value(me_dst!(fe) as usize) > wn)))
-            {
-                let a = ta.get(top);
-                let b = tb.get(top);
-                if a == vn && father_of!(node_at!(b)) == node_at!(a) as i64 {
-                    top -= 1;
-                } else {
-                    let mut eab: Option<u64> = None;
-
-                    if degree.value(w as usize) == 2
-                        && adj_front!(w)
-                            .map_or(false, |(fe, _)| newnum.value(me_dst!(fe) as usize) > wn)
+                    while vn != 1
+                        && (ta.get(top) == vn
+                            || (degree.value(w as usize) == 2
+                                && adj_front!(w)
+                                    .map_or(false, |(fe, _)| newnum.value(me_dst!(fe) as usize) > wn)))
                     {
-                        let e1 = estack.pop_value().unwrap();
-                        let e2 = estack.pop_value().unwrap();
-                        del_adj!(e2);
-                        let x = me_dst!(e2);
-                        degree.add_value(x as usize, -1);
-                        degree.add_value(v as usize, -1);
-                        let vid = next_virtual_id(next_virtual);
-                        let ev = new_edge!(v, x, vid, 1);
-                        comps.push(SplitComponent::from_array(
-                            [
-                                se!(e1),
-                                se!(e2),
-                                StackEdge {
-                                    src: v,
-                                    dst: x,
+                        let a = ta.get(top);
+                        let b = tb.get(top);
+                        if a == vn && father_of!(node_at!(b)) == node_at!(a) as i64 {
+                            top -= 1;
+                        } else {
+                            let mut eab: Option<u64> = None;
+
+                            if degree.value(w as usize) == 2
+                                && adj_front!(w)
+                                    .map_or(false, |(fe, _)| newnum.value(me_dst!(fe) as usize) > wn)
+                            {
+                                let e1 = estack.pop_value().unwrap();
+                                let e2 = estack.pop_value().unwrap();
+                                del_adj!(e2);
+                                let x = me_dst!(e2);
+                                degree.add_value(x as usize, -1);
+                                degree.add_value(v as usize, -1);
+                                let vid = next_virtual_id(next_virtual);
+                                let ev = new_edge!(v, x, vid, 1);
+                                comps.push(SplitComponent::from_array(
+                                    [
+                                        se!(e1),
+                                        se!(e2),
+                                        StackEdge {
+                                            src: v,
+                                            dst: x,
+                                            eid: vid,
+                                        },
+                                    ],
+                                    v,
+                                    x,
+                                ));
+                                if let Some(et) = estack.last_value() {
+                                    if me_src!(et) == x && me_dst!(et) == v {
+                                        let eab2 = estack.pop_value().unwrap();
+                                        del_adj!(eab2);
+                                        del_high!(eab2);
+                                        eab = Some(eab2);
+                                    }
+                                }
+                                let mut cur_virt = ev;
+                                let cur_vid = vid;
+                                if let Some(eab_v) = eab {
+                                    let vid2 = next_virtual_id(next_virtual);
+                                    let nv2 = new_edge!(v, x, vid2, 1);
+                                    comps.push(SplitComponent::from_array(
+                                        [
+                                            se!(eab_v),
+                                            StackEdge {
+                                                src: v,
+                                                dst: x,
+                                                eid: cur_vid,
+                                            },
+                                            StackEdge {
+                                                src: v,
+                                                dst: x,
+                                                eid: vid2,
+                                            },
+                                        ],
+                                        v,
+                                        x,
+                                    ));
+                                    degree.add_value(x as usize, -1);
+                                    degree.add_value(v as usize, -1);
+                                    cur_virt = nv2;
+                                }
+                                estack.push_value(cur_virt);
+                                replace_adj!(v, itp, cur_virt);
+                                degree.add_value(x as usize, 1);
+                                degree.add_value(v as usize, 1);
+                                tree_arc.set_value(x as usize, cur_virt);
+                                me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
+                                w = x;
+                                wn = newnum.value(w as usize);
+                            } else {
+                                let h = th.get(top);
+                                top -= 1;
+                                let mut ce = CE::with_capacity(0);
+                                while let Some(et) = estack.last_value() {
+                                    let nx = newnum.value(me_src!(et) as usize);
+                                    let ny = newnum.value(me_dst!(et) as usize);
+                                    if !(a <= nx && nx <= h && a <= ny && ny <= h) {
+                                        break;
+                                    }
+                                    if (nx == a && ny == b) || (ny == a && nx == b) {
+                                        let eab2 = estack.pop_value().unwrap();
+                                        del_adj!(eab2);
+                                        del_high!(eab2);
+                                        eab = Some(eab2);
+                                    } else {
+                                        let eh = estack.pop_value().unwrap();
+                                        if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
+                                            del_adj!(eh);
+                                            del_high!(eh);
+                                        }
+                                        ce.push(se!(eh));
+                                        degree.add_value(me_src!(eh) as usize, -1);
+                                        degree.add_value(me_dst!(eh) as usize, -1);
+                                    }
+                                }
+                                let pa = node_at!(a);
+                                let pb = node_at!(b);
+                                let vid = next_virtual_id(next_virtual);
+                                let ev = new_edge!(pa, pb, vid, 1);
+                                ce.push(StackEdge {
+                                    src: pa,
+                                    dst: pb,
                                     eid: vid,
-                                },
-                            ],
-                            v,
-                            x,
-                        ));
-                        if let Some(et) = estack.last_value() {
-                            if me_src!(et) == x && me_dst!(et) == v {
-                                let eab2 = estack.pop_value().unwrap();
-                                del_adj!(eab2);
-                                del_high!(eab2);
-                                eab = Some(eab2);
+                                });
+                                comps.push(SplitComponent {
+                                    edges: ce,
+                                    pole_a: pa,
+                                    pole_b: pb,
+                                });
+                                let x = pb;
+                                let mut cur_virt = ev;
+                                let cur_vid = vid;
+                                if let Some(eab_v) = eab {
+                                    let vid2 = next_virtual_id(next_virtual);
+                                    let nv2 = new_edge!(v, x, vid2, 1);
+                                    comps.push(SplitComponent::from_array(
+                                        [
+                                            se!(eab_v),
+                                            StackEdge {
+                                                src: v,
+                                                dst: x,
+                                                eid: cur_vid,
+                                            },
+                                            StackEdge {
+                                                src: v,
+                                                dst: x,
+                                                eid: vid2,
+                                            },
+                                        ],
+                                        v,
+                                        x,
+                                    ));
+                                    degree.add_value(x as usize, -1);
+                                    degree.add_value(v as usize, -1);
+                                    cur_virt = nv2;
+                                }
+                                estack.push_value(cur_virt);
+                                replace_adj!(v, itp, cur_virt);
+                                degree.add_value(x as usize, 1);
+                                degree.add_value(v as usize, 1);
+                                tree_arc.set_value(x as usize, cur_virt);
+                                me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
+                                w = x;
+                                wn = newnum.value(w as usize);
                             }
                         }
-                        let mut cur_virt = ev;
-                        let cur_vid = vid;
-                        if let Some(eab_v) = eab {
-                            let vid2 = next_virtual_id(next_virtual);
-                            let nv2 = new_edge!(v, x, vid2, 1);
-                            comps.push(SplitComponent::from_array(
-                                [
-                                    se!(eab_v),
-                                    StackEdge {
-                                        src: v,
-                                        dst: x,
-                                        eid: cur_vid,
-                                    },
-                                    StackEdge {
-                                        src: v,
-                                        dst: x,
-                                        eid: vid2,
-                                    },
-                                ],
-                                v,
-                                x,
-                            ));
-                            degree.add_value(x as usize, -1);
-                            degree.add_value(v as usize, -1);
-                            cur_virt = nv2;
-                        }
-                        estack.push_value(cur_virt);
-                        replace_adj!(v, itp, cur_virt);
-                        degree.add_value(x as usize, 1);
-                        degree.add_value(v as usize, 1);
-                        tree_arc.set_value(x as usize, cur_virt);
-                        me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
-                        w = x;
-                        wn = newnum.value(w as usize);
-                    } else {
-                        let h = th.get(top);
-                        top -= 1;
+                    }
+
+                    if lp2.value(w as usize) >= vn
+                        && lp1.value(w as usize) < vn
+                        && (father_of!(v) != s0 as i64 || cs[idx].outv() >= 2)
+                    {
+                        let l1 = lp1.value(w as usize);
                         let mut ce = CE::with_capacity(0);
+                        let mut xx = 0i64;
+                        let mut yy = 0i64;
                         while let Some(et) = estack.last_value() {
-                            let nx = newnum.value(me_src!(et) as usize);
-                            let ny = newnum.value(me_dst!(et) as usize);
-                            if !(a <= nx && nx <= h && a <= ny && ny <= h) {
+                            xx = newnum.value(me_src!(et) as usize);
+                            yy = newnum.value(me_dst!(et) as usize);
+                            let descendants = nd_arr.value(w as usize);
+                            if !((wn <= xx && xx < wn + descendants) || (wn <= yy && yy < wn + descendants))
+                            {
                                 break;
                             }
-                            if (nx == a && ny == b) || (ny == a && nx == b) {
-                                let eab2 = estack.pop_value().unwrap();
-                                del_adj!(eab2);
-                                del_high!(eab2);
-                                eab = Some(eab2);
-                            } else {
-                                let eh = estack.pop_value().unwrap();
-                                if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
-                                    del_adj!(eh);
-                                    del_high!(eh);
-                                }
-                                ce.push(se!(eh));
-                                degree.add_value(me_src!(eh) as usize, -1);
-                                degree.add_value(me_dst!(eh) as usize, -1);
-                            }
+                            let eh = estack.pop_value().unwrap();
+                            del_high!(eh);
+                            ce.push(se!(eh));
+                            degree.add_value(node_at!(xx) as usize, -1);
+                            degree.add_value(node_at!(yy) as usize, -1);
                         }
-                        let pa = node_at!(a);
-                        let pb = node_at!(b);
+                        let pl = node_at!(l1);
                         let vid = next_virtual_id(next_virtual);
-                        let ev = new_edge!(pa, pb, vid, 1);
+                        let mut ev = new_edge!(v, pl, vid, 1);
+                        let cur_vid = vid;
                         ce.push(StackEdge {
-                            src: pa,
-                            dst: pb,
+                            src: v,
+                            dst: pl,
                             eid: vid,
                         });
                         comps.push(SplitComponent {
                             edges: ce,
-                            pole_a: pa,
-                            pole_b: pb,
+                            pole_a: v,
+                            pole_b: pl,
                         });
-                        let x = pb;
-                        let mut cur_virt = ev;
-                        let cur_vid = vid;
-                        if let Some(eab_v) = eab {
+
+                        if (xx == vn && yy == l1) || (yy == vn && xx == l1) {
+                            if let Some(eh) = estack.pop_value() {
+                                if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
+                                    del_adj!(eh);
+                                }
+                                let vid2 = next_virtual_id(next_virtual);
+                                let nv2 = new_edge!(v, pl, vid2, 1);
+                                comps.push(SplitComponent::from_array(
+                                    [
+                                        se!(eh),
+                                        StackEdge {
+                                            src: v,
+                                            dst: pl,
+                                            eid: cur_vid,
+                                        },
+                                        StackEdge {
+                                            src: v,
+                                            dst: pl,
+                                            eid: vid2,
+                                        },
+                                    ],
+                                    v,
+                                    pl,
+                                ));
+                                me_hi_slot.set_value(nv2 as usize, me_hi_slot.value(eh as usize));
+                                degree.add_value(v as usize, -1);
+                                degree.add_value(pl as usize, -1);
+                                ev = nv2;
+                                me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
+                            }
+                        }
+
+                        if pl as i64 != father_of!(v) {
+                            estack.push_value(ev);
+                            replace_adj!(v, itp, ev);
+                            if me_hi_slot.value(ev as usize) == INVALID && high!(pl) < vn {
+                                let slot = hp_values.len() as u64;
+                                hp_values.push_value(vn);
+                                hp_next.push_value(hp_head.value(pl as usize));
+                                if !fold_hp_deleted {
+                                    hp_deleted.push(false);
+                                }
+                                hp_head.set_value(pl as usize, slot);
+                                me_hi_slot.set_value(ev as usize, slot);
+                            }
+                            degree.add_value(v as usize, 1);
+                            degree.add_value(pl as usize, 1);
+                        } else {
+                            del_adj_slot!(v, itp);
+                            let tav = tree_arc.value(v as usize);
                             let vid2 = next_virtual_id(next_virtual);
-                            let nv2 = new_edge!(v, x, vid2, 1);
+                            let nv2 = new_edge!(pl, v, vid2, 1);
                             comps.push(SplitComponent::from_array(
                                 [
-                                    se!(eab_v),
                                     StackEdge {
                                         src: v,
-                                        dst: x,
+                                        dst: pl,
                                         eid: cur_vid,
                                     },
                                     StackEdge {
-                                        src: v,
-                                        dst: x,
+                                        src: pl,
+                                        dst: v,
                                         eid: vid2,
                                     },
+                                    se!(tav),
                                 ],
+                                pl,
                                 v,
-                                x,
                             ));
-                            degree.add_value(x as usize, -1);
-                            degree.add_value(v as usize, -1);
-                            cur_virt = nv2;
+                            tree_arc.set_value(v as usize, nv2);
+                            me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
+                            if adj_v!(tav) != INVALID {
+                                replace_adj!(adj_v!(tav), adjacency_slot!(tav), nv2);
+                            }
                         }
-                        estack.push_value(cur_virt);
-                        replace_adj!(v, itp, cur_virt);
-                        degree.add_value(x as usize, 1);
-                        degree.add_value(v as usize, 1);
-                        tree_arc.set_value(x as usize, cur_virt);
-                        me_flags[cur_virt as usize] = (me_flags[cur_virt as usize] & !EDGE_TYPE) | 1;
-                        w = x;
-                        wn = newnum.value(w as usize);
                     }
-                }
-            }
 
-            if lp2.value(w as usize) >= vn
-                && lp1.value(w as usize) < vn
-                && (father_of!(v) != s0 as i64 || cs[idx].outv >= 2)
-            {
-                let l1 = lp1.value(w as usize);
-                let mut ce = CE::with_capacity(0);
-                let mut xx = 0i64;
-                let mut yy = 0i64;
-                while let Some(et) = estack.last_value() {
-                    xx = newnum.value(me_src!(et) as usize);
-                    yy = newnum.value(me_dst!(et) as usize);
-                    let descendants = nd_arr.value(w as usize);
-                    if !((wn <= xx && xx < wn + descendants) || (wn <= yy && yy < wn + descendants))
-                    {
-                        break;
-                    }
-                    let eh = estack.pop_value().unwrap();
-                    del_high!(eh);
-                    ce.push(se!(eh));
-                    degree.add_value(node_at!(xx) as usize, -1);
-                    degree.add_value(node_at!(yy) as usize, -1);
-                }
-                let pl = node_at!(l1);
-                let vid = next_virtual_id(next_virtual);
-                let mut ev = new_edge!(v, pl, vid, 1);
-                let cur_vid = vid;
-                ce.push(StackEdge {
-                    src: v,
-                    dst: pl,
-                    eid: vid,
-                });
-                comps.push(SplitComponent {
-                    edges: ce,
-                    pole_a: v,
-                    pole_b: pl,
-                });
-
-                if (xx == vn && yy == l1) || (yy == vn && xx == l1) {
-                    if let Some(eh) = estack.pop_value() {
-                        if !(adj_v!(eh) == v && adjacency_slot!(eh) == itp) {
-                            del_adj!(eh);
+                    if me_flags[tei as usize] & EDGE_START != 0 {
+                        while ta.get(top) != -1 {
+                            top -= 1;
                         }
-                        let vid2 = next_virtual_id(next_virtual);
-                        let nv2 = new_edge!(v, pl, vid2, 1);
-                        comps.push(SplitComponent::from_array(
-                            [
-                                se!(eh),
-                                StackEdge {
-                                    src: v,
-                                    dst: pl,
-                                    eid: cur_vid,
-                                },
-                                StackEdge {
-                                    src: v,
-                                    dst: pl,
-                                    eid: vid2,
-                                },
-                            ],
-                            v,
-                            pl,
-                        ));
-                        me_hi_slot.set_value(nv2 as usize, me_hi_slot.value(eh as usize));
-                        degree.add_value(v as usize, -1);
-                        degree.add_value(pl as usize, -1);
-                        ev = nv2;
-                        me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
-                    }
-                }
-
-                if pl as i64 != father_of!(v) {
-                    estack.push_value(ev);
-                    replace_adj!(v, itp, ev);
-                    if me_hi_slot.value(ev as usize) == INVALID && high!(pl) < vn {
-                        let slot = hp_values.len() as u64;
-                        hp_values.push_value(vn);
-                        hp_next.push_value(hp_head.value(pl as usize));
-                        hp_deleted.push(false);
-                        hp_head.set_value(pl as usize, slot);
-                        me_hi_slot.set_value(ev as usize, slot);
-                    }
-                    degree.add_value(v as usize, 1);
-                    degree.add_value(pl as usize, 1);
-                } else {
-                    del_adj_slot!(v, itp);
-                    let tav = tree_arc.value(v as usize);
-                    let vid2 = next_virtual_id(next_virtual);
-                    let nv2 = new_edge!(pl, v, vid2, 1);
-                    comps.push(SplitComponent::from_array(
-                        [
-                            StackEdge {
-                                src: v,
-                                dst: pl,
-                                eid: cur_vid,
-                            },
-                            StackEdge {
-                                src: pl,
-                                dst: v,
-                                eid: vid2,
-                            },
-                            se!(tav),
-                        ],
-                        pl,
-                        v,
-                    ));
-                    tree_arc.set_value(v as usize, nv2);
-                    me_flags[nv2 as usize] = (me_flags[nv2 as usize] & !EDGE_TYPE) | 1;
-                    if adj_v!(tav) != INVALID {
-                        replace_adj!(adj_v!(tav), adjacency_slot!(tav), nv2);
-                    }
-                }
-            }
-
-            if me_flags[tei as usize] & EDGE_START != 0 {
-                while ta.get(top) != -1 {
-                    top -= 1;
-                }
-                top -= 1;
-            }
-            while ta.get(top) != -1 && tb.get(top) != vn && high!(v) > th.get(top) {
-                top -= 1;
-            }
-
-            cs[idx].outv -= 1;
-            cs[idx].after = false;
-        } else {
-            let ei = cs[idx].ei;
-            let vn = newnum.value(cs[idx].v as usize);
-            let wn = newnum.value(me_dst!(ei) as usize);
-            if me_flags[ei as usize] & EDGE_START != 0 {
-                if ta.get(top) > wn {
-                    let mut y = 0i64;
-                    let mut bv;
-                    loop {
-                        y = std::cmp::max(y, th.get(top));
-                        bv = tb.get(top);
                         top -= 1;
-                        if ta.get(top) <= wn {
-                            break;
+                    }
+                    while ta.get(top) != -1 && tb.get(top) != vn && high!(v) > th.get(top) {
+                        top -= 1;
+                    }
+
+                    cs[idx].decrement_outv();
+                    cs[idx].set_after(false);
+                } else {
+                    let ei = cs[idx].ei();
+                    let fv = if DERIVED { me_src!(ei) } else { cs[idx].stored_v() };
+                    if SHADOW {
+                        assert_eq!(fv, shadow[idx].0, "derived path-search node");
+                    }
+                    let vn = newnum.value(fv as usize);
+                    let wn = newnum.value(me_dst!(ei) as usize);
+                    if me_flags[ei as usize] & EDGE_START != 0 {
+                        if ta.get(top) > wn {
+                            let mut y = 0i64;
+                            let mut bv;
+                            loop {
+                                y = std::cmp::max(y, th.get(top));
+                                bv = tb.get(top);
+                                top -= 1;
+                                if ta.get(top) <= wn {
+                                    break;
+                                }
+                            }
+                            push_stack_slot!();
+                            th.set(top, y);
+                            ta.set(top, wn);
+                            tb.set(top, bv);
+                        } else {
+                            push_stack_slot!();
+                            th.set(top, vn);
+                            ta.set(top, wn);
+                            tb.set(top, vn);
                         }
                     }
-                    push_stack_slot!();
-                    th.set(top, y);
-                    ta.set(top, wn);
-                    tb.set(top, bv);
+                    estack.push_value(ei);
+                }
+
+                let idx = cs.len() - 1;
+                let cur = if DERIVED { adjacency_slot!(cs[idx].ei()) } else { cs[idx].stored_cur() };
+                if SHADOW {
+                    assert_eq!(cur, shadow[idx].1, "derived path-search slot");
+                }
+                if let Some((np, ne)) = next_slot!(cur) {
+                    cs[idx].advance(np, ne);
+                    if SHADOW {
+                        shadow[idx].1 = np;
+                    }
                 } else {
-                    push_stack_slot!();
-                    th.set(top, vn);
-                    ta.set(top, wn);
-                    tb.set(top, vn);
+                    cs.pop();
+                    if SHADOW {
+                        shadow.pop();
+                    }
                 }
             }
-            estack.push_value(ei);
-        }
+            drop(cs);
+            drop(shadow);
+        }};
+    }
 
-        let idx = cs.len() - 1;
-        if let Some((np, ne)) = next_slot!(cs[idx].cur) {
-            cs[idx].cur = np;
-            cs[idx].ei = ne;
-        } else {
-            cs.pop();
-        }
+    if compact_frames {
+        path_search!(CompactPathFrame);
+    } else {
+        path_search!(WidePathFrame);
     }
 
     drop(number);
-    drop(cs);
     drop(th);
     drop(ta);
     drop(tb);
@@ -10549,7 +11278,7 @@ mod stack_tests {
         }
     }
 
-    fn triconn_with_columns<C: U64Column, S: I64Column, V: VirtualValueColumn>(
+    fn triconn_with_columns<C: SlotColumn<C>, S: I64Column, V: VirtualValueColumn>(
         graph: &Graph,
         consumed: &[bool],
         use_edge_ids_as_slots: bool,
@@ -10558,10 +11287,24 @@ mod stack_tests {
     }
 
     fn triconn_with_rank_columns<
+        C: SlotColumn<C>,
+        S: I64Column,
+        R: I64Column,
+        V: VirtualValueColumn,
+    >(
+        graph: &Graph,
+        consumed: &[bool],
+        use_edge_ids_as_slots: bool,
+    ) -> (Vec<SplitComponent>, u64) {
+        triconn_with_slot_columns::<C, S, R, V, C>(graph, consumed, use_edge_ids_as_slots)
+    }
+
+    fn triconn_with_slot_columns<
         C: U64Column,
         S: I64Column,
         R: I64Column,
         V: VirtualValueColumn,
+        A: SlotColumn<C>,
     >(
         graph: &Graph,
         consumed: &[bool],
@@ -10571,7 +11314,7 @@ mod stack_tests {
         let mut next_virtual = graph.num_edges() as u64;
         let reference = EdgeId(0);
         let mut view = GraphMut::<true>(&mut graph);
-        let components = triconn_decompose_impl::<C, S, R, V, Vec<StackEdge>, _>(
+        let components = triconn_decompose_impl::<C, S, R, V, A, Vec<StackEdge>, _>(
             &mut view,
             reference,
             &mut next_virtual,
@@ -10836,6 +11579,7 @@ mod stack_tests {
                 PackedI40Column,
                 PackedI40Column,
                 PackedU40Column,
+                PackedU40Column,
                 StackEdges,
                 _,
             >(&mut view, EdgeId(0), &mut next_virtual, &[], true);
@@ -10905,7 +11649,25 @@ mod stack_tests {
             let mut offsets = C::filled(nodes + 1, 0);
             let mut ordered = C::with_capacity(0);
             assert_eq!(
-                order_edges_by_source_phi(
+                order_edges_by_source_phi::<C, C>(
+                    nodes, input.len(), &mut offsets, &mut ordered,
+                    |edge| input[edge].map(|(source, _)| source),
+                    |edge| input[edge].unwrap().1,
+                ),
+                count,
+            );
+            for index in 0..=nodes {
+                assert_eq!(offsets.value(index), expected_offsets.value(index));
+            }
+            for index in 0..count {
+                assert_eq!(ordered.value(index), expected.value(index));
+            }
+
+            // u32 offsets and edge ids with `C` phi keys
+            let mut offsets = U32SlotColumn::filled(nodes + 1, 0);
+            let mut ordered = U32SlotColumn::with_capacity(0);
+            assert_eq!(
+                order_edges_by_source_phi::<U32SlotColumn, C>(
                     nodes, input.len(), &mut offsets, &mut ordered,
                     |edge| input[edge].map(|(source, _)| source),
                     |edge| input[edge].unwrap().1,
@@ -12061,5 +12823,550 @@ mod packed_component_owner_tests {
             assert_eq!(actual, expected, "type ordering in case {case}");
             assert_eq!(comps, reference, "complete components in case {case}");
         }
+    }
+}
+
+#[cfg(test)]
+mod triconn_layout_tests {
+    //! Tests for the triconnectivity memory savings. Each small layout must match the full one.
+    use super::*;
+
+    const ALL_OLD: TriconnLayoutOverride = TriconnLayoutOverride {
+        wide_frames: true,
+        wide_slots: true,
+        eager_labels: true,
+        separate_hp_deleted: true,
+    };
+    const ALL_NEW: TriconnLayoutOverride = TriconnLayoutOverride {
+        wide_frames: false,
+        wide_slots: false,
+        eager_labels: false,
+        separate_hp_deleted: false,
+    };
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 17
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    fn graph_of(n: usize, edges: &[(u64, u64)]) -> Graph {
+        let src: Vec<u64> = edges.iter().map(|e| e.0).collect();
+        let dst: Vec<u64> = edges.iter().map(|e| e.1).collect();
+        Graph::from_edge_arrays(n, &src, &dst)
+    }
+
+    /// Random biconnected multigraphs with a Hamiltonian cycle plus chords, parallel copies and loops.
+    fn random_multigraph(rng: &mut Lcg, n: usize, chords: usize, parallel: usize, loops: usize) -> Graph {
+        let mut perm: Vec<u64> = (0..n as u64).collect();
+        for i in (1..n).rev() {
+            perm.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        let mut edges = Vec::new();
+        for i in 0..n {
+            edges.push((perm[i], perm[(i + 1) % n]));
+        }
+        for _ in 0..chords {
+            let (a, b) = (rng.below(n as u64), rng.below(n as u64));
+            if a != b {
+                edges.push((a, b));
+            }
+        }
+        for _ in 0..parallel {
+            let e = edges[rng.below(edges.len() as u64) as usize];
+            for _ in 0..1 + rng.below(3) {
+                edges.push(if rng.below(2) == 0 { e } else { (e.1, e.0) });
+            }
+        }
+        for _ in 0..loops {
+            let v = rng.below(n as u64);
+            edges.insert(rng.below(edges.len() as u64) as usize, (v, v));
+        }
+        for i in (1..edges.len()).rev() {
+            edges.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        graph_of(n, &edges)
+    }
+
+    /// Long cycle with a few far chords, so deep DFS and many degree 2 vertices.
+    fn deep_cycle(rng: &mut Lcg, n: usize, chords: usize) -> Graph {
+        let mut edges: Vec<(u64, u64)> = (0..n as u64).map(|v| (v, (v + 1) % n as u64)).collect();
+        for _ in 0..chords {
+            let a = rng.below(n as u64);
+            let b = (a + 2 + rng.below(n as u64 - 3)) % n as u64;
+            edges.push((a, b));
+        }
+        graph_of(n, &edges)
+    }
+
+    /// r x c grid (R inside, S corners), with optional diagonals and doubled edges (P nodes).
+    fn grid(rng: &mut Lcg, r: usize, c: usize, diagonals: bool, doubled: usize) -> Graph {
+        let id = |i: usize, j: usize| (i * c + j) as u64;
+        let mut edges = Vec::new();
+        for i in 0..r {
+            for j in 0..c {
+                if j + 1 < c {
+                    edges.push((id(i, j), id(i, j + 1)));
+                }
+                if i + 1 < r {
+                    edges.push((id(i, j), id(i + 1, j)));
+                }
+                if diagonals && i + 1 < r && j + 1 < c && rng.below(2) == 0 {
+                    edges.push((id(i, j), id(i + 1, j + 1)));
+                }
+            }
+        }
+        for _ in 0..doubled {
+            let e = edges[rng.below(edges.len() as u64) as usize];
+            edges.push(e);
+        }
+        graph_of(r * c, &edges)
+    }
+
+    /// Random series parallel graph plus a few chords, giving mixed S/P/R trees.
+    fn series_parallel(rng: &mut Lcg, steps: usize, chords: usize) -> Graph {
+        let mut n = 2u64;
+        let mut edges = vec![(0u64, 1u64), (0, 1), (1, 0)];
+        for _ in 0..steps {
+            let i = rng.below(edges.len() as u64) as usize;
+            let (u, v) = edges[i];
+            if rng.below(3) != 0 {
+                let w = n;
+                n += 1;
+                edges[i] = (u, w);
+                edges.push((w, v));
+            } else {
+                edges.push((u, v));
+            }
+        }
+        for _ in 0..chords {
+            let (a, b) = (rng.below(n), rng.below(n));
+            if a != b {
+                edges.push((a, b));
+            }
+        }
+        graph_of(n as usize, &edges)
+    }
+
+    /// Wheel with subdivided spokes, doubled rim edges and a hub bundle.
+    fn wheel(rim: u64, subdivide: u64, doubled: bool) -> Graph {
+        let mut edges = Vec::new();
+        let mut next = rim + 1;
+        for v in 1..=rim {
+            let w = if v == rim { 1 } else { v + 1 };
+            edges.push((v, w));
+            if doubled && v % 3 == 0 {
+                edges.push((w, v));
+            }
+            let mut previous = 0;
+            for _ in 0..subdivide {
+                edges.push((previous, next));
+                previous = next;
+                next += 1;
+            }
+            edges.push((previous, v));
+        }
+        graph_of(next as usize, &edges)
+    }
+
+    fn corpus() -> Vec<(String, Graph)> {
+        let mut rng = Lcg(0x5eed_7a1c_0de5_2026);
+        let mut graphs = Vec::new();
+        for (n, chords, parallel, loops) in [
+            (3usize, 0usize, 2usize, 0usize),
+            (5, 3, 1, 1),
+            (12, 10, 3, 0),
+            (40, 60, 6, 2),
+            (200, 300, 20, 0),
+            (1000, 900, 60, 3),
+            (3000, 1500, 200, 0),
+            (4000, 6000, 0, 0),
+        ] {
+            for variant in 0..2 {
+                graphs.push((
+                    format!("random n={n} chords={chords} parallel={parallel} loops={loops} v{variant}"),
+                    random_multigraph(&mut rng, n, chords, parallel, loops),
+                ));
+            }
+        }
+        for (n, chords) in [(50, 3), (2000, 5), (5000, 2), (5000, 40)] {
+            graphs.push((format!("deep cycle n={n} chords={chords}"), deep_cycle(&mut rng, n, chords)));
+        }
+        for (r, c, diagonals, doubled) in [(3, 3, false, 0), (8, 9, false, 4), (30, 40, true, 10), (60, 60, false, 0)] {
+            graphs.push((format!("grid {r}x{c} diag={diagonals} doubled={doubled}"), grid(&mut rng, r, c, diagonals, doubled)));
+        }
+        for (steps, chords) in [(10, 0), (200, 2), (3000, 6), (5000, 0), (5000, 40)] {
+            graphs.push((format!("series-parallel steps={steps} chords={chords}"), series_parallel(&mut rng, steps, chords)));
+        }
+        for (rim, subdivide, doubled) in [(3, 0, false), (7, 2, true), (64, 1, true), (500, 3, false)] {
+            graphs.push((format!("wheel rim={rim} sub={subdivide} doubled={doubled}"), wheel(rim, subdivide, doubled)));
+        }
+        graphs
+    }
+
+    fn loop_flags(graph: &Graph) -> Vec<bool> {
+        (0..graph.num_edges())
+            .map(|i| {
+                let e = graph.edge(EdgeId(i as u64));
+                e.src == e.dst
+            })
+            .collect()
+    }
+
+    /// Builds the unsorted tree from the normal entry point,
+    /// on its own compacted copy of the graph or on a borrowed one.
+    fn raw_tree<CE: ComponentEdges, L: U64Column, const COMPACT: bool>(
+        graph: &Graph,
+        mode: MultiEdgeMode,
+        layout: TriconnLayoutOverride,
+    ) -> SpqrTree {
+        with_triconn_layout_override(layout, || {
+            let flags = loop_flags(graph);
+            let loops = if flags.iter().any(|&f| f) {
+                SelfLoopFlags::from_slice(&flags)
+            } else {
+                SelfLoopFlags::none()
+            };
+            if COMPACT {
+                let mut owned = graph.clone();
+                let mut view = GraphMut::<true>(&mut owned);
+                build_spqr_tree_filtered_view_impl::<_, GeneralTreeAssembly<true>, CE, L>(
+                    &mut view, loops, None, mode, true,
+                )
+            } else {
+                let mut view = GraphRef(graph);
+                build_spqr_tree_filtered_view_impl::<_, GeneralTreeAssembly, CE, L>(
+                    &mut view, loops, None, mode, true,
+                )
+            }
+        })
+    }
+
+    fn assert_trees_equal(name: &str, what: &str, a: &SpqrTree, b: &SpqrTree) {
+        assert!(a == b, "{name}: {what} differs from the established layout");
+    }
+
+    #[test]
+    fn reduced_layouts_build_the_established_raw_trees() {
+        let mut used = TriconnLayoutUse::default();
+        let singles = [
+            TriconnLayoutOverride { wide_frames: true, ..ALL_NEW },
+            TriconnLayoutOverride { wide_slots: true, ..ALL_NEW },
+            TriconnLayoutOverride { eager_labels: true, ..ALL_NEW },
+            TriconnLayoutOverride { separate_hp_deleted: true, ..ALL_NEW },
+            TriconnLayoutOverride { wide_frames: false, ..ALL_OLD },
+        ];
+        let mut compared = 0;
+        for (name, graph) in corpus() {
+            for mode in [MultiEdgeMode::General, MultiEdgeMode::Bounded] {
+                take_triconn_layout_use();
+                let old = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, mode, ALL_OLD);
+                let old_use = take_triconn_layout_use();
+                assert_eq!(old_use.compact_frames + old_use.u32_slots + old_use.deferred_labels, 0);
+                assert_eq!(old_use.folded_hp_deleted, 0);
+
+                let new = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, mode, ALL_NEW);
+                let new_use = take_triconn_layout_use();
+                used.compact_frames += new_use.compact_frames;
+                used.wide_frames += new_use.wide_frames;
+                used.u32_slots += new_use.u32_slots;
+                used.folded_hp_deleted += new_use.folded_hp_deleted;
+                used.deferred_labels += new_use.deferred_labels;
+                assert_trees_equal(&name, "all reduced layouts", &old, &new);
+
+                let packed = raw_tree::<StackEdges, PackedU40Column, true>(&graph, mode, ALL_NEW);
+                assert_trees_equal(&name, "packed labels/components", &old, &packed);
+                let packed_old = raw_tree::<StackEdges, PackedU40Column, true>(&graph, mode, ALL_OLD);
+                assert_trees_equal(&name, "packed established", &old, &packed_old);
+
+                let borrowed = raw_tree::<Vec<StackEdge>, Vec<u64>, false>(&graph, mode, ALL_NEW);
+                let borrowed_old = raw_tree::<Vec<StackEdge>, Vec<u64>, false>(&graph, mode, ALL_OLD);
+                assert_trees_equal(&name, "borrowed work graph", &borrowed_old, &borrowed);
+                assert_trees_equal(&name, "borrowed vs owned", &old, &borrowed);
+
+                if mode == MultiEdgeMode::General {
+                    for layout in singles {
+                        let mixed = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, mode, layout);
+                        assert_trees_equal(&name, &format!("{layout:?}"), &old, &mixed);
+                    }
+                }
+                compared += 1;
+            }
+        }
+        take_triconn_layout_use();
+        assert!(compared >= 50, "compared={compared}");
+        // every small layout was really used by the test cases
+        assert!(used.compact_frames > 40, "{used:?}");
+        assert!(used.u32_slots > 40, "{used:?}");
+        assert!(used.folded_hp_deleted > 40, "{used:?}");
+        assert!(used.deferred_labels > 20, "{used:?}");
+    }
+
+    /// The small column types for giant cores (u40 edges, u32 ranks and links) give the same result as the u64 ones.
+    #[test]
+    fn giant_core_column_types_match_the_established_triconn() {
+        fn run<S: I64Column, A: SlotColumn<PackedU40Column>>(
+            graph: &Graph,
+            consumed: &[bool],
+            explicit: bool,
+            layout: TriconnLayoutOverride,
+        ) -> (Vec<SplitComponent<StackEdges>>, u64) {
+            with_triconn_layout_override(layout, || {
+                let mut owned = graph.clone();
+                let mut next_virtual = owned.num_edges() as u64;
+                let reference = (0..owned.num_edges())
+                    .find(|&i| {
+                        let e = owned.edge(EdgeId(i as u64));
+                        e.src != e.dst && !consumed.get(i).copied().unwrap_or(false)
+                    })
+                    .map(|i| EdgeId(i as u64))
+                    .unwrap();
+                let mut view = GraphMut::<true>(&mut owned);
+                let components = triconn_decompose_impl::<
+                    PackedU40Column,
+                    S,
+                    CompactRankColumn,
+                    Vec<u32>,
+                    A,
+                    StackEdges,
+                    _,
+                >(&mut view, reference, &mut next_virtual, consumed, explicit);
+                (components, next_virtual)
+            })
+        }
+        let mut checked = 0;
+        for (name, graph) in corpus() {
+            if loop_flags(&graph).iter().any(|&f| f) {
+                continue;
+            }
+            // the multi edge split removes repeated pairs first, so the simple copy has no gaps
+            let mut seen = std::collections::HashSet::new();
+            let consumed_parallel: Vec<bool> = (0..graph.num_edges())
+                .map(|i| {
+                    let e = graph.edge(EdgeId(i as u64));
+                    !seen.insert((e.src.0.min(e.dst.0), e.src.0.max(e.dst.0)))
+                })
+                .collect();
+            let simple: Vec<(u64, u64)> = (0..graph.num_edges())
+                .filter(|&i| !consumed_parallel[i])
+                .map(|i| {
+                    let e = graph.edge(EdgeId(i as u64));
+                    (e.src.0, e.dst.0)
+                })
+                .collect();
+            let work = graph_of(graph.num_nodes(), &simple);
+            let no_gaps = vec![false; work.num_edges()];
+            let mut cases: Vec<(&Graph, &[bool])> = vec![(&work, &no_gaps)];
+            if consumed_parallel.iter().any(|&c| c) {
+                cases.push((&graph, &consumed_parallel));
+            }
+            for (g, consumed) in cases {
+                for explicit in [true, false] {
+                    take_triconn_layout_use();
+                    let old = run::<PackedI40Column, PackedU40Column>(g, consumed, explicit, ALL_OLD);
+                    let new = run::<CompactRankColumn, U32SlotColumn>(g, consumed, explicit, ALL_NEW);
+                    let used = take_triconn_layout_use();
+                    let gaps = consumed.iter().any(|&c| c);
+                    assert_eq!(used.compact_frames, u32::from(explicit && !gaps), "{name}");
+                    assert_eq!(used.folded_hp_deleted, 1, "{name}");
+                    assert!(old == new, "{name}: giant core column types differ");
+                    let mixed = run::<CompactRankColumn, PackedU40Column>(g, consumed, explicit, ALL_NEW);
+                    assert!(old == mixed, "{name}: u32 numbering differs");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 40, "checked={checked}");
+    }
+
+    #[test]
+    fn unsigned_permutation_inversion_matches_the_signed_inversion() {
+        let mut rng = Lcg(0x1a7e_2b3c);
+        for len in [0usize, 1, 2, 3, 63, 64, 65, 1000, 4097] {
+            for _ in 0..4 {
+                let mut perm: Vec<i64> = (1..=len as i64).collect();
+                for i in (1..len).rev() {
+                    perm.swap(i, rng.below(i as u64 + 1) as usize);
+                }
+                let mut signed = perm.clone();
+                invert_permutation(&mut signed);
+                let mut compact = CompactRankColumn(perm.iter().map(|&v| v as u32).collect());
+                invert_permutation(&mut compact);
+                for i in 0..len {
+                    assert_eq!(compact.value(i), signed[i]);
+                    assert_eq!(perm[signed[i] as usize] as usize, i + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_work_labels_materialize_the_eager_column() {
+        let mut rng = Lcg(0x1abe_15);
+        for (n, chords, parallel, loops) in [(4usize, 2usize, 2usize, 1usize), (100, 150, 30, 3), (2000, 3000, 300, 10)] {
+            let graph = random_multigraph(&mut rng, n, chords, parallel, loops);
+            let m = graph.num_edges();
+            let flags = loop_flags(&graph);
+            let loops = SelfLoopFlags::from_slice(&flags);
+            let mut next_virtual = m as u64;
+            let (_, synthetic, consumed) =
+                split_multi_edges::<Vec<StackEdge>>(&graph, &mut next_virtual, loops);
+            let mut gapped = synthetic.clone();
+            // ids that are not consecutive use the list fallback
+            for (k, entry) in gapped.iter_mut().enumerate() {
+                entry.2 += 2 * k as u64 + (k as u64 % 3);
+            }
+            for synthetic in [&synthetic, &gapped] {
+                let mut eager_graph = graph.clone();
+                let eager = eager_graph.compact_work_graph::<Vec<u64>>(&consumed, loops, synthetic);
+                let mut eager_packed_graph = graph.clone();
+                let eager_packed =
+                    eager_packed_graph.compact_work_graph::<PackedU40Column>(&consumed, loops, synthetic);
+                let mut deferred_graph = graph.clone();
+                let deferred = deferred_graph.compact_work_graph_deferred(&consumed, loops, synthetic);
+                assert_eq!(deferred.len(), eager.len());
+                assert_eq!(deferred.retained_bits.len(), m.div_ceil(64));
+                let consecutive = synthetic.windows(2).all(|w| w[1].2 == w[0].2 + 1);
+                assert_eq!(matches!(deferred.synthetic, SyntheticLabels::Range { .. }), consecutive);
+                let packed = deferred.clone().materialize::<PackedU40Column>();
+                let plain = deferred.materialize::<Vec<u64>>();
+                assert_eq!(plain, eager);
+                assert_eq!(packed.len(), eager_packed.len());
+                for i in 0..plain.len() {
+                    assert_eq!(packed.value(i), eager_packed.value(i));
+                }
+                assert_eq!(deferred_graph.num_edges(), eager_graph.num_edges());
+                for e in 0..eager_graph.num_edges() {
+                    let (a, b) = (deferred_graph.edge(EdgeId(e as u64)), eager_graph.edge(EdgeId(e as u64)));
+                    assert_eq!((a.src, a.dst), (b.src, b.dst));
+                }
+                for v in 0..n {
+                    let a: Vec<_> = deferred_graph.neighbors(NodeId(v as u64)).collect();
+                    let b: Vec<_> = eager_graph.neighbors(NodeId(v as u64)).collect();
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_layout_element_sizes() {
+        // bytes per path search frame, which matters at the memory peak on a huge core
+        assert_eq!(std::mem::size_of::<WidePathFrame>(), 40);
+        assert_eq!(std::mem::size_of::<CompactPathFrame>(), 12);
+        assert_eq!(std::mem::align_of::<CompactPathFrame>(), 4);
+        let slots = U32SlotColumn::filled(1000, INVALID);
+        assert_eq!(std::mem::size_of_val(slots.0.as_slice()), 4 * 1000);
+        assert_eq!(slots.value(999), INVALID);
+        let ranks = CompactRankColumn::filled(1000, 0);
+        assert_eq!(std::mem::size_of_val(ranks.0.as_slice()), 4 * 1000);
+        // 40 bit link columns cost 5 bytes per element
+        let wide = PackedU40Column::filled(1000, INVALID);
+        assert_eq!(wide.low.len() * 4 + wide.high.len(), 5 * 1000);
+    }
+
+    #[test]
+    fn compact_frame_and_slot_column_round_trip() {
+        let mut frame = <CompactPathFrame as PathSearchFrame>::new(7, i32::MAX as i64, 9, (1u64 << 63) - 1);
+        assert_eq!(frame.ei(), (1u64 << 63) - 1);
+        assert!(!frame.after());
+        assert_eq!(frame.outv(), i32::MAX as i64);
+        frame.set_after(true);
+        assert!(frame.after());
+        assert_eq!(frame.ei(), (1u64 << 63) - 1);
+        frame.advance(0, 5);
+        assert!(frame.after());
+        assert_eq!(frame.ei(), 5);
+        frame.set_after(false);
+        frame.decrement_outv();
+        assert_eq!(frame.outv(), i32::MAX as i64 - 1);
+        assert!(!frame.after());
+        let mut low = <CompactPathFrame as PathSearchFrame>::new(0, 0, 0, 0);
+        low.decrement_outv();
+        assert_eq!(low.outv(), -1);
+
+        let mut column = U32SlotColumn::with_capacity(0);
+        for value in [0, 1, u32::MAX as u64 - 1, INVALID] {
+            column.push_value(value);
+            assert_eq!(column.last_value(), Some(value));
+        }
+        assert_eq!(column.pop_value(), Some(INVALID));
+        assert_eq!(column.pop_value(), Some(u32::MAX as u64 - 1));
+        column.resize_values(5, INVALID);
+        assert_eq!(column.value(4), INVALID);
+        column.set_value(4, 3);
+        assert_eq!(column.value(4), 3);
+        assert!(triconn_u32_slots_fit(u32::MAX as usize - 1));
+        assert!(!triconn_u32_slots_fit(u32::MAX as usize));
+        assert!(compact_path_frames_admitted(true, i32::MAX as usize));
+        assert!(!compact_path_frames_admitted(true, i32::MAX as usize + 1));
+        assert!(!compact_path_frames_admitted(false, 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "value does not fit in a 32-bit slot column")]
+    fn u32_slot_column_rejects_its_sentinel_value() {
+        let mut column = U32SlotColumn::with_capacity(1);
+        column.push_value(u32::MAX as u64);
+    }
+
+    #[test]
+    fn identity_slot_contents_match_for_every_link_width() {
+        for len in [0usize, 1, 5, 1000] {
+            let expected: Vec<u64> = (0..len as u64).collect();
+            let from_u32: PackedU40Column =
+                SlotColumn::<PackedU40Column>::into_identity_edges(U32SlotColumn::filled(len, 7));
+            let from_u40: PackedU40Column =
+                SlotColumn::<PackedU40Column>::into_identity_edges(PackedU40Column::filled(len, 7));
+            let plain: Vec<u64> = SlotColumn::<Vec<u64>>::into_identity_edges(U32SlotColumn::filled(len, 7));
+            let plain_old: Vec<u64> = SlotColumn::<Vec<u64>>::into_identity_edges(vec![7u64; len]);
+            assert_eq!(plain, expected);
+            assert_eq!(plain_old, expected);
+            for i in 0..len {
+                assert_eq!(from_u32.value(i), i as u64);
+                assert_eq!(from_u40.value(i), i as u64);
+            }
+            assert_eq!(from_u32.low, from_u40.low);
+            assert_eq!(from_u32.high, from_u40.high);
+        }
+    }
+
+    /// Many small dense multigraphs. A few (about 1 in 2000) only pass if deleted high points are skipped.
+    #[test]
+    fn small_dense_multigraphs_match_including_deleted_high_points() {
+        let mut compared = 0;
+        let mut used = TriconnLayoutUse::default();
+        for seed in 0..24000u64 {
+            let mut rng = Lcg(seed.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x1234);
+            let n = 4 + rng.below(14) as usize;
+            let chords = rng.below(3 * n as u64) as usize;
+            let parallel = rng.below(3) as usize;
+            let graph = random_multigraph(&mut rng, n, chords, parallel, 0);
+            let old = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, MultiEdgeMode::General, ALL_OLD);
+            take_triconn_layout_use();
+            let new = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, MultiEdgeMode::General, ALL_NEW);
+            let new_use = take_triconn_layout_use();
+            used.folded_hp_deleted += new_use.folded_hp_deleted;
+            used.compact_frames += new_use.compact_frames;
+            assert_trees_equal(&format!("seed {seed}"), "all reduced layouts", &old, &new);
+            if seed % 8 == 0 {
+                let separate = TriconnLayoutOverride { separate_hp_deleted: true, ..ALL_NEW };
+                let mixed = raw_tree::<Vec<StackEdge>, Vec<u64>, true>(&graph, MultiEdgeMode::General, separate);
+                assert_trees_equal(&format!("seed {seed}"), "separate hp_deleted", &old, &mixed);
+            }
+            compared += 1;
+        }
+        assert_eq!(compared, 24000);
+        assert!(used.folded_hp_deleted > 20000 && used.compact_frames > 20000, "{used:?}");
     }
 }

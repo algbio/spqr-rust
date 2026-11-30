@@ -532,7 +532,7 @@ impl LogicalPlan {
             PlanBacking::PackedWide(r) => {
                 std::mem::size_of::<PackedWideResult>() as u64
                     + vec_bytes(&r.macros) + vec_bytes(&r.children) + vec_bytes(&r.core_edges)
-                    + vec_bytes(&r.core_nodes) + vec_bytes(&r.input_endpoints)
+                    + vec_bytes(&r.core_nodes) + r.input_endpoints.heap_bytes()
                     + r.core_spqr.as_ref().map_or(0, spqr_result_heap_bytes)
             }
         };
@@ -601,6 +601,19 @@ impl LogicalPlan {
             .checked_mul(std::mem::size_of::<crate::TreeNodeId>()) else { return 0; };
         core.tree.edge_to_tree_node = Vec::new();
         bytes as u64
+    }
+    /// Makes the plan use the caller's matching endpoint rows instead of its own copy.
+    /// Returns the bytes freed.
+    /// # Safety
+    /// See `EndpointColumn::borrow_identical`.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn borrow_input_endpoints_for_consuming_query(
+        &mut self, rows: *const [u32; 2], len: usize,
+    ) -> u64 {
+        match &mut self.result {
+            PlanBacking::PackedWide(result) => result.input_endpoints.borrow_identical(rows, len),
+            _ => 0,
+        }
     }
     pub(crate) fn native_compact_backing(&self) -> Option<(
         &crate::sp_compress::types32::SpTree, Option<&SpqrResult>

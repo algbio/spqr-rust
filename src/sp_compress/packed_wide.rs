@@ -4,6 +4,54 @@ use crate::sp_compress::integration::CompressAndSpqrResult;
 use crate::sp_compress::{types, types32};
 use crate::{NodeId, SpqrResult};
 
+/// Input endpoints of a packed tree. Either its own rows, or the same rows borrowed from the C++ side.
+pub(crate) enum EndpointColumn {
+    Owned(Vec<[u32; 2]>),
+    Borrowed { rows: std::ptr::NonNull<[u32; 2]>, len: usize },
+}
+
+// Whoever holds these rows must not modify them until all readers and the LogicalPlan are dropped
+#[allow(unsafe_code)]
+unsafe impl Send for EndpointColumn {}
+#[allow(unsafe_code)]
+unsafe impl Sync for EndpointColumn {}
+
+#[allow(unsafe_code)]
+impl std::ops::Deref for EndpointColumn {
+    type Target = [[u32; 2]];
+    fn deref(&self) -> &[[u32; 2]] {
+        match self {
+            Self::Owned(rows) => rows,
+            // Safe because of the borrowing rule above
+            Self::Borrowed { rows, len } => unsafe { std::slice::from_raw_parts(rows.as_ptr(), *len) },
+        }
+    }
+}
+
+impl EndpointColumn {
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Owned(rows) => (rows.capacity() * std::mem::size_of::<[u32; 2]>()) as u64,
+            Self::Borrowed { .. } => 0,
+        }
+    }
+
+    /// Uses the caller's rows if they are the same. Returns bytes freed, or 0 if anything differs.
+    /// # Safety
+    /// `rows` must point to `len` set rows that stay unchanged while this column is read.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn borrow_identical(&mut self, rows: *const [u32; 2], len: usize) -> u64 {
+        let Self::Owned(owned) = self else { return 0; };
+        let Some(pointer) = std::ptr::NonNull::new(rows as *mut [u32; 2]) else { return 0; };
+        if owned.len() != len { return 0; }
+        let borrowed = std::slice::from_raw_parts(rows, len);
+        if owned.as_slice() != borrowed { return 0; }
+        let bytes = self.heap_bytes();
+        *self = Self::Borrowed { rows: pointer, len };
+        bytes
+    }
+}
+
 pub(crate) struct PackedWideResult {
     pub macros: Vec<types32::SpNode>,
     // N values, then ceil(N/32) tag words
@@ -13,7 +61,7 @@ pub(crate) struct PackedWideResult {
     pub core_edges: Vec<u32>,
     pub core_edges_len: usize,
     pub core_nodes: Vec<NodeId>,
-    pub input_endpoints: Vec<[u32; 2]>,
+    pub input_endpoints: EndpointColumn,
     pub stats: types::CompressionStats,
     pub core_spqr: Option<SpqrResult>,
 }
@@ -91,8 +139,8 @@ impl PackedWideResult {
         let core_nodes = if core_node_inv.is_empty() { core_nodes } else { core_node_inv };
         Ok(Box::new(Self {
             macros: packed_macros, children: packed_children, children_len,
-            core_edges: packed_edges, core_edges_len, core_nodes, input_endpoints,
-            stats, core_spqr,
+            core_edges: packed_edges, core_edges_len, core_nodes,
+            input_endpoints: EndpointColumn::Owned(input_endpoints), stats, core_spqr,
         }))
     }
 
@@ -182,5 +230,27 @@ mod tests {
         let bytes = packed.macros.capacity() * 20 + packed.children.capacity() * 4 + packed.core_edges.capacity() * 4;
         assert!(bytes < 97 * (32 + 8 + 16));
         assert!(bytes <= 97 * (20 + 4 + 12) + 2 * 4 * 4);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn packed_endpoints_borrow_only_identical_rows() {
+        let rows: Vec<[u32; 2]> = (0..300u32).map(|i| [i, i + 1]).collect();
+        let mut column = EndpointColumn::Owned(rows.clone());
+        let mut different = rows.clone();
+        different[299] = [7, 7];
+        // Different length or content, so the column keeps its own rows
+        assert_eq!(unsafe { column.borrow_identical(rows.as_ptr(), rows.len() - 1) }, 0);
+        assert_eq!(unsafe { column.borrow_identical(different.as_ptr(), different.len()) }, 0);
+        assert!(matches!(column, EndpointColumn::Owned(_)));
+        assert_eq!(unsafe { column.borrow_identical(std::ptr::null(), rows.len()) }, 0);
+        let freed = unsafe { column.borrow_identical(rows.as_ptr(), rows.len()) };
+        assert!(freed >= 300 * 8);
+        assert!(matches!(column, EndpointColumn::Borrowed { .. }));
+        assert_eq!(column.as_ptr(), rows.as_ptr());
+        assert_eq!(&column[..], rows.as_slice());
+        assert_eq!(column.heap_bytes(), 0);
+        // already borrowed, so no second swap
+        assert_eq!(unsafe { column.borrow_identical(rows.as_ptr(), rows.len()) }, 0);
     }
 }

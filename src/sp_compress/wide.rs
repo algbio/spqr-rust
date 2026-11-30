@@ -108,9 +108,79 @@ pub struct SpTree {
     pub input_endpoints: Vec<[u64; 2]>,
 
     pub stats: CompressionStats,
+
+    /// Set only on the query path that takes over the tree.
+    /// core_nodes then stays a bitmap until the core is built.
+    pub(crate) deferred_core_nodes: Option<DeferredCoreNodes>,
+}
+
+/// Core nodes stored as a bitmap over input node ids. Expanding it gives the plain list.
+pub(crate) struct DeferredCoreNodes {
+    bits: Vec<u64>,
+    count: usize,
+    capacity: usize,
+}
+
+impl DeferredCoreNodes {
+    /// `bits` covers `nodes` ids and higher bits are cleared, and `capacity` is the usual column's size.
+    pub(crate) fn new(mut bits: Vec<u64>, nodes: usize, capacity: usize) -> Self {
+        let full_words = nodes / 64;
+        if nodes % 64 != 0 {
+            if let Some(word) = bits.get_mut(full_words) {
+                *word &= (1u64 << (nodes % 64)) - 1;
+            }
+            bits.truncate(full_words + 1);
+        } else {
+            bits.truncate(full_words);
+        }
+        let count = bits.iter().map(|word| word.count_ones() as usize).sum();
+        Self { bits, count, capacity }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Largest core node id.
+    pub(crate) fn max_node(&self) -> Option<u64> {
+        let (index, word) = self.bits.iter().enumerate().rev().find(|(_, word)| **word != 0)?;
+        Some(((index as u64) << 6) | (63 - word.leading_zeros()) as u64)
+    }
+
+    /// Visits `(core id, input node id)` in ascending order.
+    #[inline]
+    pub(crate) fn for_each(&self, mut visit: impl FnMut(usize, u64)) {
+        let mut index = 0usize;
+        for (word_index, &word) in self.bits.iter().enumerate() {
+            let base = (word_index as u64) << 6;
+            let mut word = word;
+            while word != 0 {
+                visit(index, base | word.trailing_zeros() as u64);
+                index += 1;
+                word &= word - 1;
+            }
+        }
+    }
+
+    pub(crate) fn materialize(self) -> Vec<NodeId> {
+        let mut nodes = Vec::new();
+        nodes.reserve(self.capacity);
+        self.for_each(|_, node| nodes.push(NodeId(node)));
+        debug_assert_eq!(nodes.len(), self.count);
+        nodes
+    }
 }
 
 impl SpTree {
+    /// Restores `core_nodes` from the bitmap, if there is one.
+    pub(crate) fn materialize_deferred_core_nodes(&mut self) {
+        if let Some(deferred) = self.deferred_core_nodes.take() {
+            debug_assert!(self.core_nodes.is_empty());
+            self.core_nodes = deferred.materialize();
+        }
+    }
+
     pub fn set_input_edges(&mut self, edges: &[InputEdge]) {
         self.input_endpoints.clear();
         self.input_endpoints.reserve(edges.len());
@@ -164,7 +234,10 @@ impl SpTree {
             }
         }
         self.stats.core_edges_count = self.core_edges.len() as u64;
-        self.stats.core_nodes = self.core_nodes.len() as u64;
+        self.stats.core_nodes = match &self.deferred_core_nodes {
+            Some(deferred) => deferred.len() as u64,
+            None => self.core_nodes.len() as u64,
+        };
     }
 }
 

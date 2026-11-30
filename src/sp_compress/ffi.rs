@@ -8,6 +8,7 @@ use crate::sp_compress::direct_wide::{
     decode_u40_endpoint, edge_selection_u40, edge_selection_u64,
     try_compress_degree2_direct_indexed_subset_u32, try_compress_degree2_direct_indexed_subset_u40,
     try_compress_degree2_direct_indexed_subset_u64, try_compress_degree2_direct_indexed_u32,
+    try_compress_degree2_direct_indexed_u32_deferred_core_nodes,
     try_compress_degree2_direct_indexed_u40, try_compress_degree2_direct_indexed_u64,
     EdgeSelection,
 };
@@ -926,6 +927,14 @@ pub struct CompressAndWideQueryCoreResult {
     pub macro_tree: crate::sp_compress::wide::SpTree,
     pub(crate) core: crate::wide::PackedQueryCoreResult,
     pub(crate) core_children: Vec<crate::sp_compress::wide::ChildRef>,
+    /// Merged series and parallel nodes with their children, kept packed. Only `SpCompressLogicalPlan` reads them.
+    pub(crate) parked_macros: Option<crate::sp_compress::parked_catalogue::ParkedMacroCatalogue>,
+}
+
+/// Says whether packed away series parallel parts are put back before the handle is returned.
+fn wide_plan_parked_macros_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BF_DISABLE_WIDE_PLAN_PARKED_MACROS").is_none())
 }
 
 #[inline]
@@ -1114,6 +1123,38 @@ impl WideCoreNodeMapper {
         }
     }
 
+    /// Same as `new(n_original, &core_nodes)`, but built straight from the core node bitmap.
+    fn from_deferred(
+        n_original: u64,
+        nodes: &crate::sp_compress::wide::DeferredCoreNodes,
+    ) -> Option<Self> {
+        let max_original = nodes.max_node()?;
+        if max_original == u64::MAX || (n_original != 0 && max_original >= n_original) {
+            return None;
+        }
+        let mut complete = true;
+        if let Some(domain) = Self::dense_len(nodes.len(), max_original) {
+            let mut remap = Vec::new();
+            remap.try_reserve_exact(domain).ok()?;
+            remap.resize(domain, u32::MAX);
+            nodes.for_each(|idx, node| {
+                // both values are in range, so neither conversion can fail
+                match (usize::try_from(node).ok(), u32::try_from(idx).ok()) {
+                    (Some(slot), Some(idx)) if slot < remap.len() => remap[slot] = idx,
+                    _ => complete = false,
+                }
+            });
+            complete.then_some(Self::Dense(remap))
+        } else {
+            let mut remap = std::collections::HashMap::new();
+            remap.try_reserve(nodes.len()).ok()?;
+            nodes.for_each(|idx, node| {
+                remap.insert(node, idx as u64);
+            });
+            Some(Self::Sparse(remap))
+        }
+    }
+
     #[inline]
     fn lookup(&self, original: u64) -> Option<u64> {
         match self {
@@ -1220,6 +1261,55 @@ fn force_packed_query_core() -> bool {
     query_core_test_mode() == QueryCoreTestMode::ForcePacked
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only. Fills the core node list early on this thread.
+    static EAGER_CORE_NODES_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_eager_core_nodes<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EAGER_CORE_NODES_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(EAGER_CORE_NODES_TEST.with(|cell| cell.replace(true)));
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only. Counts the bitmaps the core build read, and the ones expanded early.
+    static DEFERRED_CORE_NODES_USE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_deferred_core_nodes_use() -> (u32, u32) {
+    DEFERRED_CORE_NODES_USE.with(|cell| cell.replace((0, 0)))
+}
+
+#[inline(always)]
+fn note_deferred_core_nodes(by_core: bool) {
+    #[cfg(test)]
+    DEFERRED_CORE_NODES_USE.with(|cell| {
+        let (core, early) = cell.get();
+        cell.set(if by_core { (core + 1, early) } else { (core, early + 1) });
+    });
+    #[cfg(not(test))]
+    let _ = by_core;
+}
+
+#[inline]
+fn deferred_core_nodes_admitted() -> bool {
+    #[cfg(test)]
+    if EAGER_CORE_NODES_TEST.with(|cell| cell.get()) {
+        return false;
+    }
+    true
+}
+
 enum WideQueryCore {
     Spqr(Option<crate::wide::SpqrResult>),
     Packed(crate::wide::PackedQueryCoreResult),
@@ -1229,17 +1319,60 @@ enum WideQueryCore {
 fn build_core_query_wide(
     macro_tree: &mut crate::sp_compress::wide::SpTree,
     force_packed: bool,
+) -> (
+    WideQueryCore,
+    Vec<crate::sp_compress::wide::ChildRef>,
+    Option<crate::sp_compress::parked_catalogue::ParkedMacroCatalogue>,
+) {
+    // the core node column stays a bitmap during the core build and is expanded after
+    let deferred = macro_tree.deferred_core_nodes.take();
+    if deferred.is_some() {
+        note_deferred_core_nodes(true);
+    }
+    // The core build never reads the series parallel parts, so keep them packed until it ends
+    let parked = if macro_tree.stats.fully_sp_reducible == 0 && !macro_tree.core_edges.is_empty() {
+        crate::sp_compress::parked_catalogue::ParkedMacroCatalogue::park(macro_tree)
+    } else {
+        None
+    };
+    let (core, children) = build_core_query_wide_with(macro_tree, force_packed, deferred.as_ref());
+    if let Some(deferred) = deferred {
+        debug_assert!(macro_tree.core_nodes.is_empty());
+        macro_tree.core_nodes = deferred.materialize();
+    }
+    // Only the compressed tree reads the packed S/P pieces. Other handles get them back as full rows
+    let parked = match (parked, &core) {
+        (Some(parked), WideQueryCore::Packed(_)) if wide_plan_parked_macros_enabled() => Some(parked),
+        (Some(parked), _) => {
+            parked.restore(macro_tree);
+            None
+        }
+        (None, _) => None,
+    };
+    (core, children, parked)
+}
+
+fn build_core_query_wide_with(
+    macro_tree: &mut crate::sp_compress::wide::SpTree,
+    force_packed: bool,
+    deferred: Option<&crate::sp_compress::wide::DeferredCoreNodes>,
 ) -> (WideQueryCore, Vec<crate::sp_compress::wide::ChildRef>) {
     if macro_tree.stats.fully_sp_reducible != 0 || macro_tree.core_edges.is_empty() {
         return (WideQueryCore::Spqr(None), Vec::new());
     }
     profile_large_query_memory("core_graph_begin", macro_tree.stats.input_nodes, macro_tree.stats.input_edges);
-    let inv = &macro_tree.core_nodes;
-    let Some(remap) = WideCoreNodeMapper::new(macro_tree.stats.input_nodes, inv) else {
+    let (remap, core_node_count) = match deferred {
+        Some(nodes) => (WideCoreNodeMapper::from_deferred(macro_tree.stats.input_nodes, nodes), nodes.len()),
+        None => (
+            WideCoreNodeMapper::new(macro_tree.stats.input_nodes, &macro_tree.core_nodes),
+            macro_tree.core_nodes.len(),
+        ),
+    };
+    let Some(remap) = remap else {
         return (WideQueryCore::Spqr(None), Vec::new());
     };
-    let mut graph = crate::wide::Graph::with_capacity(inv.len(), macro_tree.core_edges.len());
-    graph.add_nodes_fast(inv.len());
+    let mut graph = crate::wide::Graph::with_capacity(core_node_count, macro_tree.core_edges.len());
+    graph.add_nodes_fast(core_node_count);
     let (children, has_self_loop, no_non_loop_parallel) = if
         consume_wide_core_children(true, false, macro_tree.core_edges.len()) {
         let Some(parts) = fill_core_graph_consuming_children(
@@ -1258,6 +1391,8 @@ fn build_core_query_wide(
         (Vec::new(), has_self_loop, core_edges_have_no_non_loop_parallel_wide(&macro_tree.core_edges))
     };
     drop(remap);
+    // Keep the children packed in 40 bit cells until the query structure is built
+    let children = crate::sp_compress::parked_catalogue::ParkedCoreChildren::park(children);
     profile_large_query_memory("core_graph_built", macro_tree.stats.input_nodes, macro_tree.stats.input_edges);
     let core = match crate::wide::build_spqr_query_core_releasing(
         &mut graph, no_non_loop_parallel, has_self_loop, force_packed,
@@ -1266,7 +1401,7 @@ fn build_core_query_wide(
         crate::wide::QueryCoreResult::Packed(core) => WideQueryCore::Packed(core),
     };
     profile_large_query_memory("core_spqr_assembled", macro_tree.stats.input_nodes, macro_tree.stats.input_edges);
-    (core, children)
+    (core, children.restore())
 }
 
 fn build_core_spqr_wide_timed(
@@ -1428,16 +1563,25 @@ fn box_wide_tree_policy(
     track_core_edge_mapping: bool,
     consume_core_children_permitted: bool,
 ) -> *mut SpCompressHandle {
+    let query_core = build_core_spqr != 0
+        && success && consume_core_children_permitted
+        && !track_core_edge_mapping && timings.is_none()
+        && wide_query_core_packing_enabled();
+    if !query_core {
+        // Only one query path keeps core nodes as a bitmap. Expand it to a full list here
+        if macro_tree.deferred_core_nodes.is_some() {
+            note_deferred_core_nodes(false);
+        }
+        macro_tree.materialize_deferred_core_nodes();
+    }
     let handle = if build_core_spqr != 0 {
-        if success && consume_core_children_permitted
-            && !track_core_edge_mapping && timings.is_none()
-            && wide_query_core_packing_enabled()
-        {
+        if query_core {
             // This core is only used for queries, so a big one may keep its rows packed
-            let (core, core_children) = build_core_query_wide(&mut macro_tree, force_packed_query_core());
+            let (core, core_children, parked_macros) =
+                build_core_query_wide(&mut macro_tree, force_packed_query_core());
             match core {
                 WideQueryCore::Packed(core) => SpCompressHandle::WideQueryPackedCore(Box::new(
-                    CompressAndWideQueryCoreResult { macro_tree, core, core_children },
+                    CompressAndWideQueryCoreResult { macro_tree, core, core_children, parked_macros },
                 )),
                 WideQueryCore::Spqr(core_spqr) => SpCompressHandle::WideWithSpqr(Box::new(
                     make_wide_spqr_result(macro_tree, core_spqr, Vec::new(), core_children),
@@ -2439,6 +2583,21 @@ pub unsafe extern "C" fn sp_compress_logical_plan_release_core_owner_index_ffi(
 ) -> u64 {
     if handle.is_null() { return 0; }
     (*handle).plan.release_core_owner_index_for_consuming_query()
+}
+
+/// Uses the caller's endpoint rows instead of the plan's own copy when they are equal.
+/// Returns the bytes freed.
+/// # Safety
+/// Call before any reader, and the rows must stay unchanged until the plan is freed.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_logical_plan_borrow_input_endpoints_ffi(
+    handle: *mut SpCompressLogicalPlan, rows: *const u32, pairs: u64,
+) -> u64 {
+    if handle.is_null() || rows.is_null() || (rows as usize) % std::mem::align_of::<[u32; 2]>() != 0 {
+        return 0;
+    }
+    let Ok(len) = usize::try_from(pairs) else { return 0; };
+    (*handle).plan.borrow_input_endpoints_for_consuming_query(rows.cast::<[u32; 2]>(), len)
 }
 
 /// Sets up the twin columns, so call before starting reader threads.
@@ -4020,6 +4179,25 @@ pub unsafe extern "C" fn sp_compress_indexed_query_consuming_ffi_u32(
     )
 }
 
+/// Same as the query that frees its input, but hands back the column of contractible (degree two) nodes
+/// after the direct reduction. The callback runs before the core build, never on the fallback path.
+#[no_mangle]
+pub unsafe extern "C" fn sp_compress_indexed_query_consuming_release_ffi_u32(
+    n_nodes: u64,
+    src_ptr: *const u32,
+    dst_ptr: *const u32,
+    edges_len: u64,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+    release_contractible: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    release_context: *mut std::ffi::c_void,
+) -> *mut SpCompressHandle {
+    compress_wide_indexed_u32_releasing(
+        n_nodes, src_ptr, dst_ptr, edges_len, contractible_ptr, contractible_len,
+        1, false, true, release_contractible.map(|release| (release, release_context)),
+    )
+}
+
 unsafe fn compress_wide_indexed_u32(
     n_nodes: u64,
     src_ptr: *const u32,
@@ -4031,6 +4209,27 @@ unsafe fn compress_wide_indexed_u32(
     track_core_edge_mapping: bool,
     consume_core_children_permitted: bool,
 ) -> *mut SpCompressHandle {
+    compress_wide_indexed_u32_releasing(
+        n_nodes, src_ptr, dst_ptr, edges_len, contractible_ptr, contractible_len,
+        build_core_spqr, track_core_edge_mapping, consume_core_children_permitted, None,
+    )
+}
+
+type ContractibleRelease = (unsafe extern "C" fn(*mut std::ffi::c_void), *mut std::ffi::c_void);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn compress_wide_indexed_u32_releasing(
+    n_nodes: u64,
+    src_ptr: *const u32,
+    dst_ptr: *const u32,
+    edges_len: u64,
+    contractible_ptr: *const u8,
+    contractible_len: u64,
+    build_core_spqr: u8,
+    track_core_edge_mapping: bool,
+    consume_core_children_permitted: bool,
+    release_contractible: Option<ContractibleRelease>,
+) -> *mut SpCompressHandle {
     let (Some(src), Some(dst), Some(contractible)) = (
         ffi_slice(src_ptr, edges_len),
         ffi_slice(dst_ptr, edges_len),
@@ -4038,11 +4237,25 @@ unsafe fn compress_wide_indexed_u32(
     ) else {
         return ptr::null_mut();
     };
+    // the core node column may stay a bitmap until the core is built
+    let defer_core_nodes = consume_core_children_permitted
+        && build_core_spqr != 0
+        && !track_core_edge_mapping
+        && deferred_core_nodes_admitted();
     let direct = {
         let _timeline = ReductionObservation::begin();
-        try_compress_degree2_direct_indexed_u32(n_nodes, src, dst, contractible)
+        if defer_core_nodes {
+            try_compress_degree2_direct_indexed_u32_deferred_core_nodes(n_nodes, src, dst, contractible)
+        } else {
+            try_compress_degree2_direct_indexed_u32(n_nodes, src, dst, contractible)
+        }
     };
     if let Some(cr) = direct {
+        // The direct reduction was the last reader of the contractible node column
+        if let Some((release, context)) = release_contractible {
+            let _ = contractible;
+            release(context);
+        }
         return box_wide_tree_policy(
             cr.tree, cr.success, build_core_spqr, None, track_core_edge_mapping,
             consume_core_children_permitted,

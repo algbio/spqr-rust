@@ -526,6 +526,11 @@ bool sp_compress_logical_plan_prepare_readers_ffi(SpCompressLogicalPlan* handle)
  * no longer permitted. Caller must guarantee exclusive ownership; prepared
  * plans are left unchanged. */
 uint64_t sp_compress_logical_plan_release_core_owner_index_ffi(SpCompressLogicalPlan* handle);
+/* a packed plan borrows the caller's identical block input
+ * endpoint rows ({source,target} u32 pairs); returns freed bytes or 0. The
+ * rows must outlive the plan; call before any reader or view is created. */
+uint64_t sp_compress_logical_plan_borrow_input_endpoints_ffi(
+    SpCompressLogicalPlan* handle, const uint32_t* rows, uint64_t pairs);
 /* Prepared parent local-edge indices, or reciprocal indices in the parent.
  * Borrowed until plan destruction; null/length=0 before preparation. */
 const uint32_t* sp_compress_logical_plan_parent_edges_ffi(
@@ -803,6 +808,20 @@ SpCompressHandle* sp_compress_indexed_query_consuming_ffi_u32(
     uint64_t edges_len,
     const uint8_t* contractible_ptr,
     uint64_t contractible_len);
+/* Same as sp_compress_indexed_query_consuming_ffi_u32. When the direct
+ * reduction succeeds, release_contractible(release_context) is called once,
+ * before the residual core is built: the contractible column is never read
+ * again. It is not called when the reduction falls back to the general
+ * reducer, which keeps reading the column until it returns. */
+SpCompressHandle* sp_compress_indexed_query_consuming_release_ffi_u32(
+    uint64_t n_nodes,
+    const uint32_t* src_ptr,
+    const uint32_t* dst_ptr,
+    uint64_t edges_len,
+    const uint8_t* contractible_ptr,
+    uint64_t contractible_len,
+    void (*release_contractible)(void*),
+    void* release_context);
 
 SpCompressHandle* sp_compress_indexed_subset_ffi_u32(
     uint64_t n_nodes,

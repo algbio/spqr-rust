@@ -174,10 +174,15 @@ struct LogicalCoreEdge {
 }
 
 #[derive(Clone, Copy)]
-enum LogicalChildren<'a> { Slice(&'a [crate::sp_compress::wide::ChildRef]), Leaf([u64;2]) }
+enum LogicalChildren<'a> {
+    Slice(&'a [crate::sp_compress::wide::ChildRef]), Leaf([u64;2]),
+    // `len` children of a stored group, read from packed 40 bit cells
+    Packed{cells:&'a super::parked_catalogue::PackedChildren40,begin:usize,len:usize},
+}
 impl<'a> LogicalChildren<'a> {
-    fn len(self)->usize{match self{Self::Slice(v)=>v.len(),Self::Leaf(_)=>2}}
-    fn get(self,index:usize)->Option<LogicalChild>{match self{Self::Slice(v)=>v.get(index).copied().map(logical_wide_child),Self::Leaf(v)=>v.get(index).copied().map(LogicalChild::Edge)}}
+    fn len(self)->usize{match self{Self::Slice(v)=>v.len(),Self::Leaf(_)=>2,Self::Packed{len,..}=>len}}
+    fn get(self,index:usize)->Option<LogicalChild>{match self{Self::Slice(v)=>v.get(index).copied().map(logical_wide_child),Self::Leaf(v)=>v.get(index).copied().map(LogicalChild::Edge),
+        Self::Packed{cells,begin,len}=>if index<len{cells.get(begin+index).map(logical_wide_child)}else{None}}}
     fn iter(self)->impl Iterator<Item=LogicalChild>+'a{(0..self.len()).filter_map(move|i|self.get(i))}
 }
 
@@ -300,6 +305,8 @@ struct WideBacking {
     core_recipes:Option<Vec<CoreRecipeEdge>>,
     core_mapping:Option<Vec<u64>>,
     compact_macros:Option<Box<CompactMacros>>,
+    // Merged nodes and their children for a packed query, kept packed until compact_macros runs
+    parked_macros:Option<super::parked_catalogue::ParkedMacroCatalogue>,
     // Packed core rows, kept only until the pass that writes node descriptions replaces them.
     // After that the core tree has no rows
     packed_core:Option<crate::wide::PackedQueryCoreSkeletons>,
@@ -380,6 +387,10 @@ impl PlanBacking {
     }
     fn macro_node(&self,id:u64)->Option<LogicalSpNode>{
         let Self::Wide(r)=self;if let Some(macros)=&r.compact_macros{return macros.node(id);}
+        if let Some(parked)=&r.parked_macros{
+            let n=parked.node(usize::try_from(id).ok()?)?;
+            return Some(LogicalSpNode{kind:n.kind,left:vertex32(u64::from(n.left))?,right:vertex32(u64::from(n.right))?,children_offset:n.children_offset,children_count:n.children_count});
+        }
         let n=r.macro_tree.macros.get(usize::try_from(id).ok()?)?;Some(LogicalSpNode{kind:n.kind,left:vertex32(n.left)?,right:vertex32(n.right)?,children_offset:n.children_offset,children_count:n.children_count})
     }
     fn macro_children(&self,node:LogicalSpNode)->Option<LogicalChildren<'_>>{
@@ -394,9 +405,50 @@ impl PlanBacking {
             return Some(LogicalChildren::Slice(macros.children.get(b..e)?));
         }
         let b=usize::try_from(node.children_offset).ok()?;let e=b.checked_add(usize::try_from(node.children_count).ok()?)?;
+        if let Some(parked)=&r.parked_macros{
+            let cells=parked.children();
+            if e>cells.len(){return None;}
+            return Some(LogicalChildren::Packed{cells,begin:b,len:e-b});
+        }
         Some(LogicalChildren::Slice(r.macro_tree.children.get(b..e)?))
     }
-    fn compact_macros(&mut self,raw_nodes:&mut RawNodes,mut directory:Vec<u32>)->Option<()> {
+    fn macro_count(&self)->usize{let Self::Wide(r)=self;r.parked_macros.as_ref().map_or(r.macro_tree.macros.len(),|p|p.len())}
+    fn macro_children_len(&self)->usize{let Self::Wide(r)=self;r.parked_macros.as_ref().map_or(r.macro_tree.children.len(),|p|p.children().len())}
+    fn compact_macros(&mut self,raw_nodes:&mut RawNodes,directory:Vec<u32>)->Option<()> {
+        let parked={let Self::Wide(r)=&*self;r.parked_macros.is_some()};
+        if parked{return self.compact_parked_macros(raw_nodes,directory);}
+        self.compact_full_macros(raw_nodes,directory)
+    }
+    // Same as compact_full_macros, but reads the S/P pieces from their packed form
+    fn compact_parked_macros(&mut self,raw_nodes:&mut RawNodes,mut directory:Vec<u32>)->Option<()> {
+        let Self::Wide(r)=self;let parked=r.parked_macros.as_ref()?;
+        let leaves=directory.iter().filter(|&&entry|entry!=INVALID).count();
+        if directory.len()!=parked.len() || leaves<directory.len()/2 || leaves==0{return Some(());}
+        let children_len=parked.children().len();
+        let mut retained=0usize;
+        for id in 0..parked.len() {
+            let n=parked.node(id)?;
+            let b=usize::try_from(n.children_offset).ok()?;let e=b.checked_add(usize::try_from(n.children_count).ok()?)?;
+            if e>children_len || e>u32::MAX as usize || vertex32(u64::from(n.left)).is_none() || vertex32(u64::from(n.right)).is_none(){return Some(());}
+            if directory[id]==INVALID{retained+=e-b;}
+        }
+        let mut nodes=Vec::with_capacity(directory.len()-leaves);
+        let mut children=Vec::with_capacity(retained);
+        for id in 0..parked.len() {
+            if directory[id]!=INVALID {continue;}
+            let n=parked.node(id)?;
+            let index=u32::try_from(nodes.len()).ok()?;
+            directory[id]=CompactMacros::NONLEAF|index;
+            nodes.push(CompactMacroNode{left:n.left,right:n.right,offset:children.len() as u32,count:n.children_count as u32,kind:n.kind,padding:[0;3]});
+            let b=n.children_offset as usize;
+            for c in b..b+n.children_count as usize {children.push(parked.children().get(c)?);}
+        }
+        debug_assert_eq!(children.len(),retained);
+        r.parked_macros=None;
+        r.compact_macros=Some(Box::new(CompactMacros{directory,nodes,children,raw_nodes:raw_nodes.share()}));
+        Some(())
+    }
+    fn compact_full_macros(&mut self,raw_nodes:&mut RawNodes,mut directory:Vec<u32>)->Option<()> {
         let Self::Wide(r)=self;let tree=&mut r.value.macro_tree;
         let leaves=directory.iter().filter(|&&entry|entry!=INVALID).count();
         if directory.len()!=tree.macros.len() || leaves<directory.len()/2 || leaves==0{return Some(());}
@@ -612,7 +664,8 @@ impl LogicalPlan {
             +r.core_recipes.as_ref().map_or(0,vec_bytes)
             +r.core_mapping.as_ref().map_or(0,vec_bytes)
             +r.packed_core.as_ref().map_or(0,|rows|rows.heap_bytes())
-            +r.compact_macros.as_ref().map_or(0,|m|m.heap_bytes()+std::mem::size_of::<CompactMacros>() as u64);
+            +r.compact_macros.as_ref().map_or(0,|m|m.heap_bytes()+std::mem::size_of::<CompactMacros>() as u64)
+            +r.parked_macros.as_ref().map_or(0,|m|m.heap_bytes());
         std::mem::size_of::<Self>() as u64 + backing
             + self.raw_nodes.heap_bytes() + vec_bytes(&self.attachments)
             + vec_bytes(&self.old_to_precanonical) + self.members.heap_bytes()
@@ -660,7 +713,7 @@ impl LogicalPlan {
         Some(())
     }
     pub(crate) fn native_wide_backing(&self) -> Option<&CompressAndSpqrResult> {
-        match &self.result { PlanBacking::Wide(r) if r.core_recipes.is_none() && r.core_mapping.is_none() && r.compact_macros.is_none() && !r.core_edges_consumed() && r.packed_core.is_none() => Some(r), _=>None }
+        match &self.result { PlanBacking::Wide(r) if r.core_recipes.is_none() && r.core_mapping.is_none() && r.compact_macros.is_none() && r.parked_macros.is_none() && !r.core_edges_consumed() && r.packed_core.is_none() => Some(r), _=>None }
     }
 
     /// Frees the lookup from edges to their tree node, before readers are shared.
@@ -695,7 +748,7 @@ impl LogicalPlan {
     }
     fn from_result_endpoints_policies(result:Box<CompressAndSpqrResult>,
         endpoints:super::ffi_logical64::LogicalInputEndpoints64,compact_core:bool,compact_macros:bool,compact_mapping:bool)->Option<Self>{
-        Self::from_value_endpoints_policies(*result,None,endpoints,compact_core,compact_macros,compact_mapping)
+        Self::from_value_endpoints_policies(*result,None,None,endpoints,compact_core,compact_macros,compact_mapping)
     }
     /// Builds a plan from a packed query core and keeps its rows packed until they are read.
     pub(super) fn from_packed_query_result(mut result:Box<super::ffi::CompressAndWideQueryCoreResult>)->Option<Self>{
@@ -713,14 +766,15 @@ impl LogicalPlan {
     }
     fn from_packed_query_endpoints_policies(result:Box<super::ffi::CompressAndWideQueryCoreResult>,
         endpoints:super::ffi_logical64::LogicalInputEndpoints64,compact_core:bool,compact_macros:bool,compact_mapping:bool)->Option<Self>{
-        let super::ffi::CompressAndWideQueryCoreResult{macro_tree,core,core_children}=*result;
+        let super::ffi::CompressAndWideQueryCoreResult{macro_tree,core,core_children,parked_macros}=*result;
         let crate::wide::PackedQueryCoreResult{core:crate::wide::PackedQueryCore{tree,skeletons},self_loops}=core;
         // the query builder used core_nodes as its inverse
         let value=CompressAndSpqrResult{macro_tree,core_spqr:Some(SpqrResult{tree,self_loops}),core_node_inv:Vec::new(),core_children};
-        Self::from_value_endpoints_policies(value,Some(skeletons),endpoints,compact_core,compact_macros,compact_mapping)
+        Self::from_value_endpoints_policies(value,Some(skeletons),parked_macros,endpoints,compact_core,compact_macros,compact_mapping)
     }
     fn from_value_endpoints_policies(mut result:CompressAndSpqrResult,
         packed_core:Option<crate::wide::PackedQueryCoreSkeletons>,
+        parked_macros:Option<super::parked_catalogue::ParkedMacroCatalogue>,
         endpoints:super::ffi_logical64::LogicalInputEndpoints64,compact_core:bool,compact_macros:bool,compact_mapping:bool)->Option<Self>{
         if result.macro_tree.stats.input_nodes>=u32::MAX as u64{return None;}
         if endpoints.len()!=usize::try_from(result.macro_tree.stats.input_edges).ok()?{return None;}
@@ -731,7 +785,12 @@ impl LogicalPlan {
         if !result.core_node_inv.is_empty(){result.macro_tree.core_nodes=Vec::new();}
         // Only queries use this handle, and they never read the edge to tree node table
         if let Some(core)=&mut result.core_spqr {core.tree.edge_to_tree_node=Vec::new();}
-        Self::from_backing(PlanBacking::Wide(Box::new(WideBacking{value:result,endpoints,core_recipes:None,core_mapping:None,compact_macros:None,packed_core})),compact_core,compact_macros,compact_mapping)
+        // The packed list of merged S/P parts replaces their usual arrays, which must be empty
+        if let Some(parked)=&parked_macros {
+            if !result.macro_tree.macros.is_empty() || !result.macro_tree.children.is_empty()
+                || parked.len() as u64!=result.macro_tree.stats.macro_count {return None;}
+        }
+        Self::from_backing(PlanBacking::Wide(Box::new(WideBacking{value:result,endpoints,core_recipes:None,core_mapping:None,compact_macros:None,parked_macros,packed_core})),compact_core,compact_macros,compact_mapping)
     }
     pub(crate) fn input_counts(&self)->(u64,u64){(self.result.stats().input_nodes,self.result.stats().input_edges)}
     pub(crate) fn leaf_recipe64(&self,node:u32)->Option<(u32,u32,u32,u64,u64,u32,u32,u64)>{
@@ -1955,9 +2014,9 @@ struct RawPlanBuilder<'a> {
 
 impl<'a> RawPlanBuilder<'a> {
     fn new(result: &'a PlanBacking,compact_macros:bool) -> Self {
-        let count=result.backing().macro_tree.macros.len();
+        let count=result.macro_count();
         let admitted=compact_macros && count>=32 && count<CompactMacros::NONLEAF as usize
-            && result.backing().macro_tree.children.len()<=u32::MAX as usize;
+            && result.macro_children_len()<=u32::MAX as usize;
         Self {
             result,
             raw_nodes: Vec::new(),

@@ -7,6 +7,8 @@ pub(crate) mod direct_wide;
 pub mod ffi;
 pub mod integration;
 pub mod iso;
+#[allow(unsafe_code)]
+pub(crate) mod parked_catalogue;
 pub mod logical_plan;
 pub mod logical_plan64;
 #[allow(unsafe_code)]

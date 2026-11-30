@@ -1,6 +1,6 @@
 use crate::sp_compress::wide::{
-    child_is_macro, make_child_edge, make_child_macro, ChildRef, CompressionResult, CoreEdge, SpNode, SpTree,
-    SP_KIND_PARALLEL, SP_KIND_SERIES,
+    child_is_macro, make_child_edge, make_child_macro, ChildRef, CompressionResult, CoreEdge,
+    DeferredCoreNodes, SpNode, SpTree, SP_KIND_PARALLEL, SP_KIND_SERIES,
 };
 use crate::wide::{EdgeId, NodeId};
 
@@ -578,6 +578,19 @@ pub(crate) fn try_compress_degree2_direct_indexed_u32(
     try_compress_degree2_direct_impl(n_nodes, IndexedEdges { src, dst }, contractible)
 }
 
+/// Same reduction for a query that frees its input, but the caller must build the core node list.
+pub(crate) fn try_compress_degree2_direct_indexed_u32_deferred_core_nodes(
+    n_nodes: u64,
+    src: &[u32],
+    dst: &[u32],
+    contractible: &[u8],
+) -> Option<CompressionResult> {
+    if src.len() != dst.len() {
+        return None;
+    }
+    try_compress_degree2_direct_impl_policy(n_nodes, IndexedEdges { src, dst }, contractible, true)
+}
+
 pub(crate) fn try_compress_degree2_direct_indexed_u40(
     n_nodes: u64,
     src_low: &[u32],
@@ -671,17 +684,40 @@ fn try_compress_degree2_direct_impl<E: DirectEdges>(
     input_edges: E,
     contractible: &[u8],
 ) -> Option<CompressionResult> {
+    try_compress_degree2_direct_impl_policy(n_nodes, input_edges, contractible, false)
+}
+
+fn try_compress_degree2_direct_impl_policy<E: DirectEdges>(
+    n_nodes: u64,
+    input_edges: E,
+    contractible: &[u8],
+    defer_core_nodes: bool,
+) -> Option<CompressionResult> {
     if n_nodes <= PAIR_KEY_NODE_LIMIT {
-        try_compress_degree2_direct_rows::<E, PairKeyedRows>(n_nodes, input_edges, contractible)
+        try_compress_degree2_direct_rows_policy::<E, PairKeyedRows>(
+            n_nodes, input_edges, contractible, defer_core_nodes,
+        )
     } else {
-        try_compress_degree2_direct_rows::<E, WideCoreRows>(n_nodes, input_edges, contractible)
+        try_compress_degree2_direct_rows_policy::<E, WideCoreRows>(
+            n_nodes, input_edges, contractible, defer_core_nodes,
+        )
     }
 }
 
+#[cfg(test)]
 fn try_compress_degree2_direct_rows<E: DirectEdges, R: CoreRows>(
     n_nodes: u64,
     input_edges: E,
     contractible: &[u8],
+) -> Option<CompressionResult> {
+    try_compress_degree2_direct_rows_policy::<E, R>(n_nodes, input_edges, contractible, false)
+}
+
+fn try_compress_degree2_direct_rows_policy<E: DirectEdges, R: CoreRows>(
+    n_nodes: u64,
+    input_edges: E,
+    contractible: &[u8],
+    defer_core_nodes: bool,
 ) -> Option<CompressionResult> {
     let n = usize::try_from(n_nodes).ok()?;
     if contractible.len() < n {
@@ -789,16 +825,22 @@ fn try_compress_degree2_direct_rows<E: DirectEdges, R: CoreRows>(
             core_node_bits[v_idx >> 6] |= 1u64 << (v_idx & 63);
         }
     }
-    tree.core_nodes
-        .reserve(grouped.len().saturating_mul(2).min(n));
-    for (word_idx, mut word) in core_node_bits.into_iter().enumerate() {
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            let node = word_idx * 64 + bit;
-            if node < n {
-                tree.core_nodes.push(NodeId(node as u64));
+    let core_nodes_capacity = grouped.len().saturating_mul(2).min(n);
+    if defer_core_nodes {
+        // The query that uses this tree builds this column later, from the bitmap
+        tree.deferred_core_nodes =
+            Some(DeferredCoreNodes::new(core_node_bits, n, core_nodes_capacity));
+    } else {
+        tree.core_nodes.reserve(core_nodes_capacity);
+        for (word_idx, mut word) in core_node_bits.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let node = word_idx * 64 + bit;
+                if node < n {
+                    tree.core_nodes.push(NodeId(node as u64));
+                }
+                word &= word - 1;
             }
-            word &= word - 1;
         }
     }
     tree.core_edges = grouped;
